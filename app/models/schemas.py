@@ -1749,8 +1749,8 @@ class UserListResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str
-    new_password: str
-    confirm_new_password: str
+    new_password: str = Field(..., min_length=8, max_length=128)
+    confirm_new_password: str = Field(..., min_length=8, max_length=128)
 
 # Update UserRegisterRequest to include role_id
 class UserRegisterRequest(BaseModel):
@@ -1762,8 +1762,8 @@ class UserRegisterRequest(BaseModel):
     division_id: Optional[int] = None
     mobile_number: str
     email: str
-    password: str
-    confirm_password: str
+    password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
     reporting_officer_id: Optional[int] = None
 
 

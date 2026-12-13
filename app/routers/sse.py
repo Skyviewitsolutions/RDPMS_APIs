@@ -75,8 +75,8 @@ async def sse_telemetry(
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"SSE telemetry error: {e}")
-                yield f"event: error\ndata: {json.dumps({'message': str(e)})}\n\n"
+                logger.exception(f"SSE telemetry error: {e}")
+                yield f"event: error\ndata: {json.dumps({'message': 'Internal telemetry stream error'})}\n\n"
                 await asyncio.sleep(1)
     
     return StreamingResponse(
@@ -149,8 +149,8 @@ async def sse_alerts(
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"SSE alerts error: {e}")
-                yield f"event: error\ndata: {json.dumps({'message': str(e)})}\n\n"
+                logger.exception(f"SSE alerts error: {e}")
+                yield f"event: error\ndata: {json.dumps({'message': 'Internal alert stream error'})}\n\n"
                 await asyncio.sleep(1)
     
     return StreamingResponse(
@@ -208,8 +208,8 @@ async def sse_health(
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error(f"SSE health error: {e}")
-                yield f"event: error\ndata: {json.dumps({'message': str(e)})}\n\n"
+                logger.exception(f"SSE health error: {e}")
+                yield f"event: error\ndata: {json.dumps({'message': 'Internal health stream error'})}\n\n"
                 await asyncio.sleep(1)
     
     return StreamingResponse(

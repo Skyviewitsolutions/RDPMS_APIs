@@ -33,6 +33,7 @@ class ConnectionManager:
         self.connection_counter = 0
         self.heartbeat_interval = 30  # seconds
         self.heartbeat_timeout = 60  # seconds
+        self._pubsub_task: Optional[asyncio.Task] = None
     
     async def connect(self, websocket: WebSocket, station_code: str, client_info: Dict[str, Any] = None):
         """Accept a new WebSocket connection and register it"""
@@ -133,32 +134,108 @@ class ConnectionManager:
                 asyncio.create_task(self._close_connection(conn_id))
                 break
     
-    async def broadcast_to_station(
-        self, 
-        station_code: str, 
+    async def _local_broadcast_to_station(
+        self,
+        station_code: str,
         message: Dict[str, Any],
-        exclude: Optional[WebSocket] = None
+        exclude: Optional[WebSocket] = None,
     ):
-        """Broadcast a message to all clients subscribed to a station"""
+        """Send a message to WebSocket clients connected to this process for `station_code`."""
         if station_code not in self.station_connections:
             return
-        
+
         message_str = json.dumps(message)
         disconnected = []
-        
+
         for connection in self.station_connections[station_code]:
             if connection == exclude:
                 continue
-            
+
             try:
                 await connection.send_text(message_str)
             except Exception as e:
                 logger.error(f"Error sending to WebSocket: {e}")
                 disconnected.append(connection)
-        
-        # Clean up disconnected clients
+
         for conn in disconnected:
             self.disconnect(conn)
+
+    async def broadcast_to_station(
+        self,
+        station_code: str,
+        message: Dict[str, Any],
+        exclude: Optional[WebSocket] = None
+    ):
+        """Broadcast a message locally or across processes via Redis Pub/Sub when QUEUE_ENABLED=true."""
+        from app.database import settings
+
+        if settings.QUEUE_ENABLED and exclude is None:
+            from app.services.queue_service import queue_service
+
+            published = await queue_service.publish_realtime_event({
+                "station_code": station_code,
+                "message": message,
+            })
+            if published:
+                return
+
+        await self._local_broadcast_to_station(station_code, message, exclude=exclude)
+
+    def start_pubsub_listener(self) -> None:
+        """Listen on Redis Pub/Sub and forward worker-emitted events to local WebSocket clients."""
+        from app.database import settings
+
+        if not settings.QUEUE_ENABLED:
+            return
+        if self._pubsub_task is None or self._pubsub_task.done():
+            self._pubsub_task = asyncio.create_task(self._pubsub_loop(), name="ws-pubsub-relay")
+
+    async def stop_pubsub_listener(self) -> None:
+        if self._pubsub_task is None:
+            return
+        self._pubsub_task.cancel()
+        try:
+            await self._pubsub_task
+        except asyncio.CancelledError:
+            pass
+        self._pubsub_task = None
+
+    async def _pubsub_loop(self) -> None:
+        from app.services.queue_service import WS_CHANNEL, queue_service
+
+        delay = 1
+        while True:
+            pubsub = None
+            try:
+                client = await queue_service.get_async_client()
+                pubsub = client.pubsub()
+                await pubsub.subscribe(WS_CHANNEL)
+                delay = 1
+                logger.info(f"WebSocket Pub/Sub relay subscribed to {WS_CHANNEL}")
+                async for item in pubsub.listen():
+                    if item.get("type") != "message":
+                        continue
+                    try:
+                        payload = json.loads(item["data"])
+                        station_code = payload.get("station_code")
+                        message = payload.get("message")
+                        if station_code and isinstance(message, dict):
+                            await self._local_broadcast_to_station(station_code, message)
+                    except Exception:
+                        logger.debug("Invalid WebSocket Pub/Sub payload ignored", exc_info=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(f"WebSocket Pub/Sub relay error: {exc}. Reconnecting in {delay}s")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+            finally:
+                if pubsub is not None:
+                    try:
+                        await pubsub.unsubscribe(WS_CHANNEL)
+                        await pubsub.aclose()
+                    except Exception:
+                        pass
     
     async def send_to_connection(self, websocket: WebSocket, message: Dict[str, Any]):
         """Send a message to a specific connection"""

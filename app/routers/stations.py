@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import List
 
+from app.auth_utils import require_admin
 from app.database import get_db
 from app.services.websocket_manager import safe_notify_dashboard
 from app.models.models import Station, Division
@@ -71,8 +72,8 @@ def get_station(station_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("", response_model=StandardResponse[StationResponse], status_code=status.HTTP_201_CREATED)
-@router.post("/", response_model=StandardResponse[StationResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False)
+@router.post("", response_model=StandardResponse[StationResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
+@router.post("/", response_model=StandardResponse[StationResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False, dependencies=[Depends(require_admin)])
 def create_station(payload: StationCreate, db: Session = Depends(get_db)):
     """Create a new station"""
     division_id = payload.division_id
@@ -117,7 +118,7 @@ def create_station(payload: StationCreate, db: Session = Depends(get_db)):
     }
 
 
-@router.put("/{station_id}", response_model=StandardResponse[StationResponse])
+@router.put("/{station_id}", response_model=StandardResponse[StationResponse], dependencies=[Depends(require_admin)])
 def update_station(station_id: int, payload: StationUpdate, db: Session = Depends(get_db)):
     """Update a station"""
     station = db.query(Station).filter(Station.id == station_id).first()
@@ -151,7 +152,7 @@ def update_station(station_id: int, payload: StationUpdate, db: Session = Depend
     }
 
 
-@router.delete("/{station_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{station_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)])
 def delete_station(station_id: int, db: Session = Depends(get_db)):
     """Delete a station"""
     station = db.query(Station).filter(Station.id == station_id).first()

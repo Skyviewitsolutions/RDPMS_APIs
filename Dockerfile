@@ -40,8 +40,13 @@ COPY . .
 # Expose port
 EXPOSE 8000
 
-# Make start script executable
-RUN chmod +x start.sh
+# Make start script executable and run as non-root user
+RUN chmod +x start.sh \
+    && groupadd --system appuser \
+    && useradd --system --gid appuser --no-create-home appuser \
+    && chown -R appuser:appuser /app
 
-# Run startup script
-ENTRYPOINT ["./start.sh"]
+USER appuser
+
+# Default command (allows worker service override via command:)
+CMD ["./start.sh"]

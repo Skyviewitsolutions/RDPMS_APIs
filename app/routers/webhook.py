@@ -1,43 +1,33 @@
 import re
-import json
 import math
 import logging
-import asyncio
 from datetime import datetime, timezone
-from typing import List, Optional, Union
+from typing import Callable, Dict, Any, List, Optional, Union
 from fastapi import APIRouter, Depends, HTTPException, Security, Request
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from prometheus_client import Counter, Histogram
 
+from app.auth_utils import constant_time_equals
 from app.database import get_db, settings
-from app.constants import ASSET_TYPE_MAP
-from app.models.models import Gateway, Telemetry, AssetParameter, Asset, AlertEvent, TelemetryWaveform
-from app.routers.gateway import _resolve_station_from_stngw_id, _offset_event_timestamp
-from app.services.parameter_config_service import param_config_service
-from app.services.redis_service import redis_service
+from app.models.models import Gateway
+from app.services.ingestion_service import (
+    get_or_create_gateway_with_station,
+    ingest_event_payload,
+    ingest_fixed_payload,
+    ingest_health_payload,
+    ingest_image_payload,
+    ingest_information_payload,
+    normalize_timestamp,
+    safe_create_task,
+)
+from app.services.queue_service import queue_service
 from app.services.websocket_manager import websocket_manager
 
 router = APIRouter(prefix="/webhook", tags=["Webhook Ingestion"])
 logger = logging.getLogger("webhook")
-
-
-def safe_create_task(coro):
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(coro)
-    except RuntimeError:
-        try:
-            import anyio
-
-            async def await_coro():
-                await coro
-
-            anyio.from_thread.run(await_coro)
-        except Exception as exc:
-            logger.error(f"Background task failed: {exc}")
-            coro.close()
+security_logger = logging.getLogger("security")
 
 # ============ Metrics Collection ============
 
@@ -57,13 +47,16 @@ webhook_latency = Histogram(
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
 
-def verify_api_key(api_key: Optional[str] = Security(api_key_header)) -> bool:
+def verify_api_key(request: Request, api_key: Optional[str] = Security(api_key_header)) -> bool:
+    client_ip = request.headers.get("X-Forwarded-For", request.client.host if request.client else "unknown").split(",")[0].strip()
     if not api_key:
+        security_logger.warning("Missing API key path=%s ip=%s", request.url.path, client_ip)
         raise HTTPException(
             status_code=401,
             detail="API key missing. Please provide X-API-Key header."
         )
-    if api_key != settings.API_KEY:
+    if not constant_time_equals(api_key, settings.API_KEY):
+        security_logger.warning("Invalid API key path=%s ip=%s", request.url.path, client_ip)
         raise HTTPException(
             status_code=401,
             detail="Invalid API key."
@@ -125,60 +118,9 @@ def _check_gateway_cert_binding(cn: Optional[str], gateway: Gateway):
 
 # ============ Helper Functions ============
 
-def normalize_timestamp(timestamp: str) -> str:
-    """
-    Ensure timestamp has exactly 3 decimal places for milliseconds: DD-MM-YYYY HH:mm:ss.SSS
-    """
-    timestamp = timestamp.strip()
-    if '.' in timestamp:
-        main, ms = timestamp.rsplit('.', 1)
-        # Pad or truncate milliseconds to 3 digits
-        ms = ms[:3].ljust(3, '0')
-        return f"{main}.{ms}"
-    else:
-        return f"{timestamp}.000"
-
-def _get_or_create_gateway_with_station(stngw_id: str, db: Session, imei: Optional[str] = None) -> Gateway:
-    stngw_id = stngw_id.upper().strip()
-    gateway = db.query(Gateway).filter(Gateway.stngw_id == stngw_id).first()
-    if not gateway:
-        station_id = _resolve_station_from_stngw_id(stngw_id, db)
-        gateway = Gateway(stngw_id=stngw_id, station_id=station_id, imei=imei)
-        db.add(gateway)
-        db.flush()
-    else:
-        if gateway.station_id is None:
-            gateway.station_id = _resolve_station_from_stngw_id(stngw_id, db)
-            db.flush()
-        # Update imei if this request carries one and we don't have one yet,
-        # or if it differs (log — could indicate a card swap or an error).
-        if imei:
-            if gateway.imei is None:
-                gateway.imei = imei
-                db.flush()
-            elif gateway.imei != imei:
-                logger.warning(
-                    f"Gateway {stngw_id} reported imei={imei!r} but has {gateway.imei!r} on record. "
-                    f"Not overwriting automatically — investigate before updating."
-                )
-
-    if gateway.station_id is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Station gateway ID '{stngw_id}' is not mapped to any registered station. Please register the station with zone/division/station hex codes matching this gateway ID."
-        )
-    return gateway
+_get_or_create_gateway_with_station = get_or_create_gateway_with_station
 
 BATCH_SIZE = 1000
-
-def _batch_insert(records: List[Telemetry], db: Session):
-    """
-    Batch insert telemetry records to avoid memory issues with large payloads.
-    """
-    for i in range(0, len(records), BATCH_SIZE):
-        batch = records[i:i+BATCH_SIZE]
-        db.add_all(batch)
-        db.flush()
 
 # ============ Schemas ============
 
@@ -462,6 +404,70 @@ class ImageWebhookPayload(BaseModel):
 
 # ============ Endpoints ============
 
+def _unwrap_payload(payload: Any, id_field: str, id_prefix: str) -> Any:
+    if isinstance(payload, list):
+        if not payload:
+            raise HTTPException(status_code=400, detail="Empty payload array")
+        payload = payload[0]
+    if not getattr(payload, id_field, None):
+        setattr(payload, id_field, f"{id_prefix}-{int(datetime.now(timezone.utc).timestamp())}")
+    return payload
+
+
+def _handle_webhook_ingestion(
+    kind: str,
+    payload: Any,
+    id_field: str,
+    id_prefix: str,
+    sync_fn: Callable[[Dict[str, Any], Session], Dict[str, Any]],
+    db: Session,
+    mtls_cn: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Dispatch an HTTP webhook payload to Redis Streams queue or sync ingestion."""
+    payload = _unwrap_payload(payload, id_field, id_prefix)
+    req_id = getattr(payload, id_field)
+    logger.info(f"{id_field.upper()}: {req_id} | GW: {payload.stngw_id} | {kind} ingestion start.")
+
+    with webhook_latency.labels(kind).time():
+        try:
+            if settings.REQUIRE_MTLS:
+                existing_gw = db.query(Gateway).filter(Gateway.stngw_id == payload.stngw_id.upper().strip()).first()
+                if existing_gw is not None:
+                    _check_gateway_cert_binding(mtls_cn, existing_gw)
+
+            payload_dict = payload.model_dump()
+            if settings.QUEUE_ENABLED and settings.QUEUE_HTTP_WEBHOOKS:
+                msg_id = queue_service.enqueue_ingestion_sync(
+                    kind=kind,
+                    payload_dict=payload_dict,
+                    stngw_id=payload.stngw_id,
+                    source="http",
+                    rqi=req_id,
+                )
+                webhook_requests.labels(kind, "queued").inc()
+                return {
+                    "status": "queued",
+                    id_field: req_id,
+                    "queued": True,
+                    "message_id": msg_id,
+                    "message": "Accepted for asynchronous ingestion",
+                }
+
+            response_data = sync_fn(payload_dict, db)
+            status_label = response_data.get("status", "success")
+            webhook_requests.labels(kind, status_label).inc()
+            logger.info(f"{id_field.upper()}: {req_id} | GW: {payload.stngw_id} | {kind} ingestion complete.")
+            return response_data
+        except HTTPException:
+            webhook_requests.labels(kind, "error").inc()
+            raise
+        except Exception as e:
+            db.rollback()
+            logger.exception(f"{id_field.upper()}: {req_id} | GW: {payload.stngw_id} | {kind} ingestion failed: {e}")
+            webhook_requests.labels(kind, "error").inc()
+            raise HTTPException(status_code=500, detail="Internal server error during webhook ingestion")
+
+
 @router.post("/parameters/fixed", status_code=200)
 def receive_fixed_parameters(
     payload: Union[List[FixedParameterWebhookPayload], FixedParameterWebhookPayload],
@@ -471,205 +477,10 @@ def receive_fixed_parameters(
 ):
     """
     Receive fixed-interval parameter data (every 5 sec). Supports batch processing and partial success responses.
-    Accepts the payload either as a bare object or wrapped in a JSON array
-    (real gateway payloads observed wrapped in `[{...}]`) — only the first
-    element is used if an array is sent with more than one.
+    Accepts the payload either as a bare object or wrapped in a JSON array.
     """
-    if isinstance(payload, list):
-        if not payload:
-            raise HTTPException(status_code=400, detail="Empty payload array")
-        payload = payload[0]
-    if not payload.rqi:
-        payload.rqi = f"RQI-AUTO-{int(datetime.now(timezone.utc).timestamp())}"
+    return _handle_webhook_ingestion("fixed", payload, "rqi", "RQI-AUTO", ingest_fixed_payload, db, mtls_cn=mtls_cn)
 
-    logger.info(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Fixed parameters ingestion start.")
-    with webhook_latency.labels('fixed').time():
-        try:
-            stngw_id = payload.stngw_id.upper().strip()
-            gateway = _get_or_create_gateway_with_station(stngw_id, db, imei=payload.imei)
-
-            # Pre-resolve existing keys & known parameters
-            candidate_para_ids = {p.para_id.upper() for p in payload.parameters if p.para_id}
-            
-            # Query parameter ID to asset number code mapping
-            asset_mappings = {}
-            if candidate_para_ids:
-                rows = (
-                    db.query(AssetParameter.para_id, Asset.asset_number_code)
-                    .join(Asset, Asset.id == AssetParameter.asset_id)
-                    .filter(AssetParameter.para_id.in_(candidate_para_ids))
-                    .all()
-                )
-                asset_mappings = {r.para_id.upper(): r.asset_number_code for r in rows}
-
-            existing_keys = set()
-            if candidate_para_ids:
-                existing_rows = (
-                    db.query(Telemetry.para_id, Telemetry.prt, Telemetry.prv)
-                    .filter(
-                        Telemetry.gateway_id == gateway.id,
-                        Telemetry.para_id.in_(candidate_para_ids),
-                    )
-                    .all()
-                )
-                existing_keys = {(r.para_id, r.prt, r.prv) for r in existing_rows}
-
-                known_para_ids = {
-                    r.para_id for r in
-                    db.query(AssetParameter.para_id)
-                    .filter(AssetParameter.para_id.in_(candidate_para_ids))
-                    .all()
-                }
-                for pid in candidate_para_ids - known_para_ids:
-                    db.add(AssetParameter(para_id=pid, asset_id=None, prloc=None, is_assigned=False))
-                if candidate_para_ids - known_para_ids:
-                    db.flush()
-
-            saved_count = 0
-            duplicate_count = 0
-            errors = []
-            records_to_insert = []
-            last_para_id = None
-            last_prt = None
-
-            for param in payload.parameters:
-                # If this parameter block only has raw waveform data, associate it with the preceding parameter
-                if not param.para_id and param.raw:
-                    if last_para_id:
-                        db.add(TelemetryWaveform(
-                            para_id=last_para_id,
-                            prt=last_prt,
-                            raw=param.raw,
-                        ))
-                    continue
-
-                if not param.para_id:
-                    continue
-
-                para_id_upper = param.para_id.upper()
-                last_para_id = para_id_upper
-                last_prt = param.prt[-1] if param.prt else None
-
-                try:
-                    if param.prv and param.prt:
-                        for i, value in enumerate(param.prv):
-                            timestamp = param.prt[i]
-                            dedup_key = (para_id_upper, timestamp, value)
-                            if dedup_key in existing_keys:
-                                duplicate_count += 1
-                                continue
-                            existing_keys.add(dedup_key)
-
-                            record = Telemetry(
-                                gateway_id=gateway.id,
-                                para_id=para_id_upper,
-                                prv=value,
-                                prt=timestamp,
-                                received_at=datetime.now(timezone.utc),
-                                raw_payload=json.dumps({
-                                    "rqi": payload.rqi,
-                                    "stngw_id": stngw_id,
-                                    "para_id": param.para_id,
-                                    "prv": value,
-                                    "prt": timestamp,
-                                    "packet_type": "fixed_interval_5_9"
-                                })
-                            )
-                            records_to_insert.append(record)
-                            saved_count += 1
-                        
-                        latest_value = param.prv[-1]
-                        health = param_config_service.check_parameter_health(
-                            para_id=para_id_upper,
-                            value=latest_value
-                        )
-                        if health["status"] == "warning":
-                            logger.warning(f"Parameter {param.para_id} is in warning state: {health['message']}")
-
-                        # Update EquipmentRoom for Temp (50), Humidity (51), and Door Status (40)
-                        if len(para_id_upper) >= 6:
-                            param_type = para_id_upper[4:6]
-                            if param_type in ["50", "51", "40"]:
-                                room_type = None
-                                if para_id_upper.startswith("F0"): room_type = "RR"
-                                elif para_id_upper.startswith("F1"): room_type = "IPS"
-                                elif para_id_upper.startswith("F2"): room_type = "BATT"
-                                
-                                if room_type and gateway.station_id:
-                                    from app.models.models import EquipmentRoom
-                                    room = db.query(EquipmentRoom).filter(
-                                        EquipmentRoom.station_id == gateway.station_id,
-                                        EquipmentRoom.room_type == room_type
-                                    ).first()
-                                    
-                                    if room:
-                                        if param_type == "50":
-                                            room.temperature = latest_value
-                                        elif param_type == "51":
-                                            room.humidity = latest_value
-                                        elif param_type == "40":
-                                            room.door_status = "OPEN" if float(latest_value) == 1.0 else "CLOSED"
-
-                    if param.raw:
-                        db.add(TelemetryWaveform(
-                            para_id=para_id_upper,
-                            prt=last_prt,
-                            raw=param.raw,
-                        ))
-                except Exception as e:
-                    errors.append({
-                        "para_id": param.para_id,
-                        "error": str(e)
-                    })
-
-            if records_to_insert:
-                _batch_insert(records_to_insert, db)
-            db.commit()
-
-            # Broadcast to WebSocket
-            station_code = gateway.station.station_code if (gateway and gateway.station) else None
-            if station_code and records_to_insert:
-                for param in payload.parameters:
-                    if param.para_id and param.prv:
-                        para_id_upper = param.para_id.upper()
-                        asset_number_code = asset_mappings.get(para_id_upper)
-                        safe_create_task(
-                            websocket_manager.broadcast_parameter_update(
-                                stngw_id=stngw_id,
-                                station_code=station_code,
-                                para_id=para_id_upper,
-                                value=param.prv[-1],
-                                timestamp=param.prt[-1],
-                                asset_number_code=asset_number_code
-                            )
-                        )
-                safe_create_task(
-                    websocket_manager.broadcast_dashboard_update("telemetry_updated")
-                )
-            
-            status_msg = "success"
-            if errors:
-                status_msg = "partial_success" if saved_count > 0 else "failed"
-
-            response_data = {
-                "status": status_msg,
-                "rqi": payload.rqi,
-                "message": f"Processed parameters: saved={saved_count}, skipped={duplicate_count}, errors={len(errors)}",
-                "records_saved": saved_count,
-                "duplicates_skipped": duplicate_count,
-                "errors": errors
-            }
-            logger.info(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Fixed parameters ingestion complete: {response_data['message']}")
-            webhook_requests.labels('fixed', status_msg).inc()
-            return response_data
-        except HTTPException as e:
-            webhook_requests.labels('fixed', 'error').inc()
-            raise
-        except Exception as e:
-            db.rollback()
-            logger.error(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Fixed parameters ingestion failed: {str(e)}")
-            webhook_requests.labels('fixed', 'error').inc()
-            raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/parameters/event", status_code=200)
 def receive_event_parameters(
@@ -682,180 +493,8 @@ def receive_event_parameters(
     Receive event-based parameter data (Point machine/ELB current sampled every 20ms). Supports batching and partial success.
     Accepts the payload either as a bare object or wrapped in a JSON array.
     """
-    if isinstance(payload, list):
-        if not payload:
-            raise HTTPException(status_code=400, detail="Empty payload array")
-        payload = payload[0]
-    if not payload.rqi:
-        payload.rqi = f"RQI-AUTO-{int(datetime.now(timezone.utc).timestamp())}"
+    return _handle_webhook_ingestion("event", payload, "rqi", "RQI-AUTO", ingest_event_payload, db, mtls_cn=mtls_cn)
 
-    logger.info(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Event parameters ingestion start.")
-    with webhook_latency.labels('event').time():
-        try:
-            stngw_id = payload.stngw_id.upper().strip()
-            gateway = _get_or_create_gateway_with_station(stngw_id, db, imei=payload.imei)
-
-            candidate_para_ids = {p.para_id.upper() for p in payload.parameters if p.para_id}
-
-            # Query parameter ID to asset number code mapping
-            asset_mappings = {}
-            if candidate_para_ids:
-                rows = (
-                    db.query(AssetParameter.para_id, Asset.asset_number_code)
-                    .join(Asset, Asset.id == AssetParameter.asset_id)
-                    .filter(AssetParameter.para_id.in_(candidate_para_ids))
-                    .all()
-                )
-                asset_mappings = {r.para_id.upper(): r.asset_number_code for r in rows}
-
-            existing_keys = set()
-            if candidate_para_ids:
-                existing_rows = (
-                    db.query(Telemetry.para_id, Telemetry.prt, Telemetry.prv)
-                    .filter(
-                        Telemetry.gateway_id == gateway.id,
-                        Telemetry.para_id.in_(candidate_para_ids),
-                    )
-                    .all()
-                )
-                existing_keys = {(r.para_id, r.prt, r.prv) for r in existing_rows}
-
-                known_para_ids = {
-                    r.para_id for r in
-                    db.query(AssetParameter.para_id)
-                    .filter(AssetParameter.para_id.in_(candidate_para_ids))
-                    .all()
-                }
-                for pid in candidate_para_ids - known_para_ids:
-                    db.add(AssetParameter(para_id=pid, asset_id=None, prloc=None, is_assigned=False))
-                if candidate_para_ids - known_para_ids:
-                    db.flush()
-
-            saved_count = 0
-            duplicate_count = 0
-            errors = []
-            records_to_insert = []
-
-            for param in payload.parameters:
-                para_id_upper = param.para_id.upper()
-                try:
-                    for i, value in enumerate(param.prv):
-                        timestamp = _offset_event_timestamp(param.prt, i, 20)
-                        dedup_key = (para_id_upper, timestamp, value)
-                        if dedup_key in existing_keys:
-                            duplicate_count += 1
-                            continue
-                        existing_keys.add(dedup_key)
-
-                        record = Telemetry(
-                            gateway_id=gateway.id,
-                            para_id=para_id_upper,
-                            prv=value,
-                            prt=timestamp,
-                            received_at=datetime.now(timezone.utc),
-                            raw_payload=json.dumps({
-                                "rqi": payload.rqi,
-                                "stngw_id": stngw_id,
-                                "para_id": param.para_id,
-                                "prv": value,
-                                "prt": timestamp,
-                                "packet_type": "event_based_5_10"
-                            })
-                        )
-                        records_to_insert.append(record)
-                        saved_count += 1
-
-                    # Store full raw waveform if present — this endpoint's
-                    # own docstring says "Point machine/ELB current sampled
-                    # every 20ms", which is exactly the kind of operation
-                    # the raw current/vibration curve comes from. Confirmed
-                    # needed for diagnostics/predictive maintenance;
-                    # previously accepted but silently dropped.
-                    if param.raw:
-                        db.add(TelemetryWaveform(
-                            para_id=para_id_upper,
-                            prt=param.prt if isinstance(param.prt, str) else (param.prt[-1] if param.prt else None),
-                            raw=param.raw,
-                        ))
-
-                    # Update EquipmentRoom for Temp (50), Humidity (51), and Door Status (40)
-                    if param.prv and len(para_id_upper) >= 6:
-                        latest_value = param.prv[-1]
-                        param_type = para_id_upper[4:6]
-                        if param_type in ["50", "51", "40"]:
-                            room_type = None
-                            if para_id_upper.startswith("F0"): room_type = "RR"
-                            elif para_id_upper.startswith("F1"): room_type = "IPS"
-                            elif para_id_upper.startswith("F2"): room_type = "BATT"
-
-                            if room_type and gateway.station_id:
-                                from app.models.models import EquipmentRoom
-                                room = db.query(EquipmentRoom).filter(
-                                    EquipmentRoom.station_id == gateway.station_id,
-                                    EquipmentRoom.room_type == room_type
-                                ).first()
-
-                                if room:
-                                    if param_type == "50":
-                                        room.temperature = latest_value
-                                    elif param_type == "51":
-                                        room.humidity = latest_value
-                                    elif param_type == "40":
-                                        room.door_status = "OPEN" if float(latest_value) == 1.0 else "CLOSED"
-                except Exception as e:
-                    errors.append({
-                        "para_id": param.para_id,
-                        "error": str(e)
-                    })
-
-            if records_to_insert:
-                _batch_insert(records_to_insert, db)
-            db.commit()
-
-            # Broadcast to WebSocket
-            station_code = gateway.station.station_code if (gateway and gateway.station) else None
-            if station_code and records_to_insert:
-                for param in payload.parameters:
-                    if param.prv:
-                        para_id_upper = param.para_id.upper()
-                        asset_number_code = asset_mappings.get(para_id_upper)
-                        safe_create_task(
-                            websocket_manager.broadcast_parameter_update(
-                                stngw_id=stngw_id,
-                                station_code=station_code,
-                                para_id=para_id_upper,
-                                value=param.prv[-1],
-                                timestamp=param.prt,
-                                asset_number_code=asset_number_code
-                            )
-                        )
-                safe_create_task(
-                    websocket_manager.broadcast_dashboard_update("telemetry_updated")
-                )
-            
-            status_msg = "success"
-            if errors:
-                status_msg = "partial_success" if saved_count > 0 else "failed"
-
-            response_data = {
-                "status": status_msg,
-                "rqi": payload.rqi,
-                "message": f"Processed event parameters: saved={saved_count}, skipped={duplicate_count}, errors={len(errors)}",
-                "records_saved": saved_count,
-                "duplicates_skipped": duplicate_count,
-                "errors": errors
-            }
-            logger.info(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Event parameters ingestion complete: {response_data['message']}")
-            webhook_requests.labels('event', status_msg).inc()
-            return response_data
-        except HTTPException as e:
-            webhook_requests.labels('event', 'error').inc()
-            raise
-        except Exception as e:
-            db.rollback()
-            logger.error(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Event parameters ingestion failed: {str(e)}")
-            webhook_requests.labels('event', 'error').inc()
-            raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/health", status_code=200)
 def receive_health_data(
@@ -868,181 +507,7 @@ def receive_health_data(
     Receive health status of sensors and gateway. Raises alerts if faulty, resolves alerts when healthy.
     Accepts the payload either as a bare object or wrapped in a JSON array.
     """
-    if isinstance(payload, list):
-        if not payload:
-            raise HTTPException(status_code=400, detail="Empty payload array")
-        payload = payload[0]
-    if not payload.rqi:
-        payload.rqi = f"RQI-AUTO-{int(datetime.now(timezone.utc).timestamp())}"
-
-    logger.info(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Health diagnostic ingestion start.")
-    with webhook_latency.labels('health').time():
-        try:
-            stngw_id = payload.stngw_id.upper().strip()
-            gateway = _get_or_create_gateway_with_station(stngw_id, db, imei=payload.imei)
-
-            alerts_created = 0
-            alerts_resolved = 0
-
-            # Gateway health check
-            if payload.stngw_health:
-                is_healthy = (payload.stngw_health.stngwh_id == "00")
-                
-                # Update health in cache
-                safe_create_task(redis_service.store_gateway_health(stngw_id, is_healthy, payload.stngw_health.stngwh_t))
-                
-                # Broadcast gateway health update
-                station_code = gateway.station.station_code if (gateway and gateway.station) else None
-                if station_code:
-                    safe_create_task(
-                        websocket_manager.broadcast_health_update(
-                            station_code=station_code,
-                            device_type="gateway",
-                            device_id=stngw_id,
-                            status="healthy" if is_healthy else "faulty",
-                            timestamp=payload.stngw_health.stngwh_t
-                        )
-                    )
-
-                if is_healthy:
-                    # Clear active GATEWAY_FAULTY alert for this station
-                    existing_alerts = db.query(AlertEvent).filter(
-                        AlertEvent.station_id == gateway.station_id,
-                        AlertEvent.alert_type == "Failure",
-                        AlertEvent.asset_no == "GATEWAY",
-                        AlertEvent.cause == "GATEWAY_FAULTY",
-                        AlertEvent.alert_status == "Active"
-                    ).all()
-                    for alert in existing_alerts:
-                        alert.alert_status = "Cleared"
-                        alert.rectification_time = datetime.now(timezone.utc)
-                        alert.remark = "Resolved automatically: Gateway reported healthy status code 00."
-                        alerts_resolved += 1
-                else:
-                    try:
-                        norm_t = normalize_timestamp(payload.stngw_health.stngwh_t)
-                        alert_time = datetime.strptime(norm_t, '%d-%m-%Y %H:%M:%S.%f')
-                    except ValueError:
-                        alert_time = datetime.now(timezone.utc)
-
-                    existing_alert = db.query(AlertEvent).filter(
-                        AlertEvent.station_id == gateway.station_id,
-                        AlertEvent.alert_type == "Failure",
-                        AlertEvent.asset_no == "GATEWAY",
-                        AlertEvent.cause == "GATEWAY_FAULTY",
-                        AlertEvent.alert_status == "Active"
-                    ).first()
-
-                    if not existing_alert:
-                        alert = AlertEvent(
-                            station_id=gateway.station_id,
-                            alert_type="Failure",
-                            asset_type_hex="00",
-                            asset_no="GATEWAY",
-                            cause="GATEWAY_FAULTY",
-                            alert_status="Active",
-                            acknowledged=False,
-                            alert_time=alert_time,
-                            remark="Gateway reported unhealthy status code 01."
-                        )
-                        db.add(alert)
-                        alerts_created += 1
-
-            # Sensor health check
-            if payload.sensor_health:
-                for sensor in payload.sensor_health:
-                    is_healthy = (sensor.sh_id == "00")
-                    
-                    # Store health in cache
-                    safe_create_task(redis_service.store_sensor_health(stngw_id, sensor.para_id, is_healthy, sensor.sh_t))
-                    
-                    # Broadcast sensor health update
-                    station_code = gateway.station.station_code if (gateway and gateway.station) else None
-                    if station_code:
-                        safe_create_task(
-                            websocket_manager.broadcast_health_update(
-                                station_code=station_code,
-                                device_type="sensor",
-                                device_id=sensor.para_id.upper(),
-                                status="healthy" if is_healthy else "faulty",
-                                timestamp=sensor.sh_t
-                            )
-                        )
-                    
-                    ap = db.query(AssetParameter).filter(AssetParameter.para_id == sensor.para_id.upper()).first()
-                    asset_id = ap.asset_id if ap else None
-                    asset = db.query(Asset).filter(Asset.id == asset_id).first() if asset_id else None
-                    asset_no = asset.asset_number_code if asset else "UNKNOWN"
-                    asset_type_hex = asset.asset_type_hex if asset else "00"
-
-                    if is_healthy:
-                        # Clear active SENSOR_FAULTY alert for this station/asset/parameter
-                        existing_alerts = db.query(AlertEvent).filter(
-                            AlertEvent.station_id == gateway.station_id,
-                            AlertEvent.alert_type == "Failure",
-                            AlertEvent.asset_no == asset_no,
-                            AlertEvent.cause == f"SENSOR_FAULTY_{sensor.para_id.upper()}",
-                            AlertEvent.alert_status == "Active"
-                        ).all()
-                        for alert in existing_alerts:
-                            alert.alert_status = "Cleared"
-                            alert.rectification_time = datetime.now(timezone.utc)
-                            alert.remark = f"Resolved automatically: Sensor parameter {sensor.para_id} reported healthy status code 00."
-                            alerts_resolved += 1
-                    else:
-                        try:
-                            norm_t = normalize_timestamp(sensor.sh_t)
-                            alert_time = datetime.strptime(norm_t, '%d-%m-%Y %H:%M:%S.%f')
-                        except ValueError:
-                            alert_time = datetime.now(timezone.utc)
-
-                        existing_alert = db.query(AlertEvent).filter(
-                            AlertEvent.station_id == gateway.station_id,
-                            AlertEvent.alert_type == "Failure",
-                            AlertEvent.asset_no == asset_no,
-                            AlertEvent.cause == f"SENSOR_FAULTY_{sensor.para_id.upper()}",
-                            AlertEvent.alert_status == "Active"
-                        ).first()
-
-                        if not existing_alert:
-                            alert = AlertEvent(
-                                station_id=gateway.station_id,
-                                alert_type="Failure",
-                                asset_type_hex=asset_type_hex,
-                                asset_no=asset_no,
-                                cause=f"SENSOR_FAULTY_{sensor.para_id.upper()}",
-                                alert_status="Active",
-                                acknowledged=False,
-                                alert_time=alert_time,
-                                remark=f"Sensor parameter {sensor.para_id} reported unhealthy status code 01.",
-                                asset_id=asset_id
-                            )
-                            db.add(alert)
-                            alerts_created += 1
-
-            db.commit()
-            if alerts_created or alerts_resolved:
-                safe_create_task(
-                    websocket_manager.broadcast_dashboard_update("alert_updated")
-                )
-            response_data = {
-                "status": "success",
-                "rqi": payload.rqi,
-                "message": f"Health data processed: alerts_created={alerts_created}, alerts_resolved={alerts_resolved}",
-                "alerts_created": alerts_created,
-                "alerts_resolved": alerts_resolved
-            }
-            logger.info(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Health diagnostic complete: {response_data['message']}")
-            webhook_requests.labels('health', 'success').inc()
-            return response_data
-        except HTTPException as e:
-            webhook_requests.labels('health', 'error').inc()
-            raise
-        except Exception as e:
-            db.rollback()
-            logger.error(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Health diagnostic failed: {str(e)}")
-            webhook_requests.labels('health', 'error').inc()
-            raise HTTPException(status_code=500, detail=str(e))
+    return _handle_webhook_ingestion("health", payload, "rqi", "RQI-AUTO", ingest_health_payload, db, mtls_cn=mtls_cn)
 
 @router.post("/discovery", status_code=200)
 def receive_discovery(
@@ -1090,9 +555,9 @@ def receive_discovery(
             raise
         except Exception as e:
             db.rollback()
-            logger.error(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Gateway discovery failed: {str(e)}")
+            logger.exception(f"RQI: {payload.rqi} | GW: {payload.stngw_id} | Gateway discovery failed: {e}")
             webhook_requests.labels('discovery', 'error').inc()
-            raise HTTPException(status_code=500, detail=str(e))
+            raise HTTPException(status_code=500, detail="Internal server error during gateway discovery")
 
 @router.post("/time_sync_confirm", status_code=200)
 def receive_time_sync_confirm(
@@ -1147,17 +612,6 @@ def receive_config_confirm(
             "config_items": len(payload.config)
         }
 
-# Reverse lookup: asset_type_code (e.g. "EOP") -> asset_type_hex (e.g. "00").
-# Built once at import time. asset "50" = Integrated Power Supply unit
-# (code "IPS"), room "F1" = IPS Room (code "IPSR") — these were previously
-# both coded "IPS", which violates AssetTypeMaster.asset_type_code's unique
-# constraint and crashes seeding; now distinct. para_id-derived
-# asset_type_hex (unambiguous, see below) is still preferred over this
-# lookup when available, since a few other codes may collide in the future.
-_CODE_TO_ASSET_TYPE_HEX = {}
-for _hex, (_code, _name) in ASSET_TYPE_MAP.items():
-    _CODE_TO_ASSET_TYPE_HEX.setdefault(_code, _hex)
-
 @router.post("/information", status_code=200)
 def receive_information(
     payload: Union[List[InformationWebhookPayload], InformationWebhookPayload],
@@ -1171,119 +625,8 @@ def receive_information(
     data the "Configure Slave" admin flow would otherwise set by hand.
     Accepts the payload either as a bare object or wrapped in a JSON array.
     """
-    if isinstance(payload, list):
-        if not payload:
-            raise HTTPException(status_code=400, detail="Empty payload array")
-        payload = payload[0]
-    if not payload.resi:
-        payload.resi = f"RESI-AUTO-{int(datetime.now(timezone.utc).timestamp())}"
+    return _handle_webhook_ingestion("information", payload, "resi", "RESI-AUTO", ingest_information_payload, db, mtls_cn=mtls_cn)
 
-    logger.info(f"RESI: {payload.resi} | GW: {payload.stngw_id} | Information ingestion start, assets={len(payload.info)}")
-    with webhook_latency.labels('information').time():
-        try:
-            stngw_id = payload.stngw_id.upper().strip()
-            gateway = _get_or_create_gateway_with_station(stngw_id, db, imei=payload.imei)
-
-            assets_created = 0
-            assets_updated = 0
-            params_mapped = 0
-            errors = []
-
-            for entry in payload.info:
-                try:
-                    # Prefer deriving asset_type_hex from the first para_id
-                    # (unambiguous, byte 1 of para_id) over asset_type_code —
-                    # the byte is always the source of truth when available.
-                    asset_type_hex = None
-                    if entry.para_id:
-                        asset_type_hex = entry.para_id[0][0:2].upper()
-                    elif entry.asset_type_code in _CODE_TO_ASSET_TYPE_HEX:
-                        asset_type_hex = _CODE_TO_ASSET_TYPE_HEX[entry.asset_type_code]
-                    else:
-                        errors.append(f"{entry.smms_asset_code}: could not resolve asset_type_hex (no para_id, unknown asset_type_code {entry.asset_type_code!r})")
-                        continue
-
-                    additional = entry.additional_info or {}
-
-                    asset = db.query(Asset).filter(
-                        Asset.station_gateway_id == stngw_id,
-                        Asset.asset_type_hex == asset_type_hex,
-                        Asset.asset_number_id == entry.asset_number_id,
-                    ).first()
-
-                    if asset is None:
-                        asset = Asset(
-                            smms_asset_code=entry.smms_asset_code,
-                            smms_asset_name=entry.asset_number_code,
-                            asset_number_code=entry.asset_number_code,
-                            asset_number_id=entry.asset_number_id,
-                            asset_type_hex=asset_type_hex,
-                            station_gateway_id=stngw_id,
-                            station_id=gateway.station_id,
-                            make=additional.get("make"),
-                            model=additional.get("model"),
-                            attr1=additional.get("attr1"),
-                            attr2=additional.get("attr2"),
-                            last_sync=datetime.utcnow(),
-                        )
-                        db.add(asset)
-                        db.flush()
-                        assets_created += 1
-                    else:
-                        asset.smms_asset_code = entry.smms_asset_code
-                        asset.asset_number_code = entry.asset_number_code
-                        if "make" in additional:
-                            asset.make = additional.get("make")
-                        if "model" in additional:
-                            asset.model = additional.get("model")
-                        if "attr1" in additional:
-                            asset.attr1 = additional.get("attr1")
-                        if "attr2" in additional:
-                            asset.attr2 = additional.get("attr2")
-                        asset.last_sync = datetime.utcnow()
-                        assets_updated += 1
-
-                    # Map each para_id to this asset + its monitoring location
-                    for i, para_id in enumerate(entry.para_id):
-                        prloc = entry.prloc[i] if i < len(entry.prloc) else None
-                        asset_param = db.query(AssetParameter).filter(
-                            AssetParameter.para_id == para_id
-                        ).first()
-                        if asset_param is None:
-                            asset_param = AssetParameter(para_id=para_id)
-                            db.add(asset_param)
-                        asset_param.asset_id = asset.id
-                        if prloc is not None:
-                            asset_param.prloc = prloc
-                        asset_param.is_assigned = True
-                        params_mapped += 1
-
-                except Exception as e:
-                    errors.append(f"{entry.smms_asset_code}: {str(e)}")
-
-            db.commit()
-            if assets_created or assets_updated:
-                safe_create_task(
-                    websocket_manager.broadcast_dashboard_update("asset_updated")
-                )
-            logger.info(f"RESI: {payload.resi} | GW: {payload.stngw_id} | Information ingestion complete. created={assets_created} updated={assets_updated} params_mapped={params_mapped}")
-            webhook_requests.labels('information', 'success').inc()
-            return {
-                "status": "success",
-                "resi": payload.resi,
-                "assets_created": assets_created,
-                "assets_updated": assets_updated,
-                "params_mapped": params_mapped,
-                "errors": errors,
-            }
-        except HTTPException:
-            webhook_requests.labels('information', 'error').inc()
-            raise
-        except Exception as e:
-            db.rollback()
-            logger.error(f"RESI: {payload.resi} | GW: {payload.stngw_id} | Information ingestion failed: {str(e)}")
-            webhook_requests.labels('information', 'error').inc()
-            raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/image", status_code=200)
 def receive_image(
@@ -1295,76 +638,7 @@ def receive_image(
     """
     Receive Image data (Annexure B §5.8) — a full snapshot of every
     parameter's last known value at one instant. Stored the same way as a
-    fixed-interval reading (dedup + auto-register unmapped para_id), since
-    that's exactly what it structurally is: one more (para_id, value,
-    timestamp) triple per parameter.
+    fixed-interval reading (dedup + auto-register unmapped para_id).
     Accepts the payload either as a bare object or wrapped in a JSON array.
     """
-    if isinstance(payload, list):
-        if not payload:
-            raise HTTPException(status_code=400, detail="Empty payload array")
-        payload = payload[0]
-    if not payload.resi:
-        payload.resi = f"RESI-AUTO-{int(datetime.now(timezone.utc).timestamp())}"
-
-    logger.info(f"RESI: {payload.resi} | GW: {payload.stngw_id} | Image ingestion start, parameters={len(payload.image)}")
-    with webhook_latency.labels('image').time():
-        try:
-            stngw_id = payload.stngw_id.upper().strip()
-            gateway = _get_or_create_gateway_with_station(stngw_id, db, imei=payload.imei)
-
-            saved = 0
-            skipped = 0
-            errors = []
-            new_records = []
-
-            for item in payload.image:
-                try:
-                    asset_param = db.query(AssetParameter).filter(
-                        AssetParameter.para_id == item.para_id
-                    ).first()
-                    if asset_param is None:
-                        asset_param = AssetParameter(para_id=item.para_id)
-                        db.add(asset_param)
-                        db.flush()
-
-                    for value, ts in zip(item.prv, item.prt):
-                        exists = db.query(Telemetry).filter(
-                            Telemetry.para_id == item.para_id,
-                            Telemetry.prt == ts,
-                            Telemetry.prv == value,
-                        ).first()
-                        if exists:
-                            skipped += 1
-                            continue
-                        new_records.append(Telemetry(
-                            gateway_id=gateway.id,
-                            para_id=item.para_id,
-                            prv=value,
-                            prt=ts,
-                            is_processed=False,
-                        ))
-                        saved += 1
-                except Exception as e:
-                    errors.append(f"{item.para_id}: {str(e)}")
-
-            _batch_insert(new_records, db)
-            db.commit()
-
-            logger.info(f"RESI: {payload.resi} | GW: {payload.stngw_id} | Image ingestion complete. saved={saved} skipped={skipped}")
-            webhook_requests.labels('image', 'success').inc()
-            return {
-                "status": "success",
-                "resi": payload.resi,
-                "saved": saved,
-                "skipped": skipped,
-                "errors": errors,
-            }
-        except HTTPException:
-            webhook_requests.labels('image', 'error').inc()
-            raise
-        except Exception as e:
-            db.rollback()
-            logger.error(f"RESI: {payload.resi} | GW: {payload.stngw_id} | Image ingestion failed: {str(e)}")
-            webhook_requests.labels('image', 'error').inc()
-            raise HTTPException(status_code=500, detail=str(e)) 
+    return _handle_webhook_ingestion("image", payload, "resi", "RESI-AUTO", ingest_image_payload, db, mtls_cn=mtls_cn)

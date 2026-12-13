@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import List
 
+from app.auth_utils import require_admin
 from app.database import get_db
 from app.services.websocket_manager import safe_notify_dashboard
 from app.models.models import Zone
@@ -52,8 +53,8 @@ def get_zone(zone_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("", response_model=StandardResponse[ZoneResponse], status_code=status.HTTP_201_CREATED)
-@router.post("/", response_model=StandardResponse[ZoneResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False)
+@router.post("", response_model=StandardResponse[ZoneResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
+@router.post("/", response_model=StandardResponse[ZoneResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False, dependencies=[Depends(require_admin)])
 def create_zone(payload: ZoneCreate, db: Session = Depends(get_db)):
     """Create a new zone"""
     existing = db.query(Zone).filter(Zone.zone_code == payload.zone_code).first()
@@ -84,7 +85,7 @@ def create_zone(payload: ZoneCreate, db: Session = Depends(get_db)):
     }
 
 
-@router.put("/{zone_id}", response_model=StandardResponse[ZoneResponse])
+@router.put("/{zone_id}", response_model=StandardResponse[ZoneResponse], dependencies=[Depends(require_admin)])
 def update_zone(zone_id: int, payload: ZoneUpdate, db: Session = Depends(get_db)):
     """Update a zone"""
     zone = db.query(Zone).filter(Zone.id == zone_id).first()
@@ -104,7 +105,7 @@ def update_zone(zone_id: int, payload: ZoneUpdate, db: Session = Depends(get_db)
     }
 
 
-@router.delete("/{zone_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{zone_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)])
 def delete_zone(zone_id: int, db: Session = Depends(get_db)):
     """Delete a zone (also deletes related divisions and stations)"""
     zone = db.query(Zone).filter(Zone.id == zone_id).first()

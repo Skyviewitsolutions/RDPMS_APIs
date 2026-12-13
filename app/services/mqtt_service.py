@@ -18,8 +18,11 @@ from starlette.concurrency import run_in_threadpool
 
 from app.database import SessionLocal, settings
 from app.routers import webhook as wh
+from app.services.queue_service import queue_service
 
 logger = logging.getLogger("mqtt")
+
+_QUEUED_KINDS = {"fixed", "event", "health", "information", "image"}
 
 mqtt_messages = Counter(
     "mqtt_messages_total",
@@ -250,7 +253,21 @@ async def process_message(topic: str, raw: bytes) -> str:
         return done("id_mismatch")
 
     try:
-        await run_in_threadpool(_invoke_sync, _ROUTES[kind], payload)
+        if settings.QUEUE_ENABLED and kind in _QUEUED_KINDS:
+            req_id = getattr(first, "rqi", None) or getattr(first, "resi", None)
+            await queue_service.enqueue_ingestion(
+                kind=kind,
+                payload_dict=first.model_dump(),
+                stngw_id=topic_gw,
+                source="mqtt",
+                rqi=req_id,
+            )
+            return done("ok")
+
+        result = await run_in_threadpool(_invoke_sync, _ROUTES[kind], payload)
+        if isinstance(result, dict) and result.get("status") == "failed":
+            logger.warning(f"GW: {topic_gw} | {kind}: handler returned failed: {result.get('errors')}")
+            return done("error")
         return done("ok")
     except HTTPException as exc:
         # e.g. 400 "station gateway ID is not mapped to any registered station"
@@ -264,6 +281,7 @@ async def process_message(topic: str, raw: bytes) -> str:
 class MqttIngestService:
     def __init__(self) -> None:
         self._task: Optional[asyncio.Task] = None
+        self._status_task: Optional[asyncio.Task] = None
         self.connected = False
         self.connected_since: Optional[datetime] = None
         self.last_error: Optional[str] = None
@@ -276,17 +294,32 @@ class MqttIngestService:
             return
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name="mqtt-ingest")
+        if settings.QUEUE_ENABLED and (self._status_task is None or self._status_task.done()):
+            self._status_task = asyncio.create_task(self._status_publish_loop(), name="mqtt-status-pub")
 
     async def stop(self) -> None:
-        if self._task is None:
-            return
-        self._task.cancel()
-        try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
+        for task in (self._status_task, self._task):
+            if task is not None:
+                task.cancel()
+        for task in (self._status_task, self._task):
+            if task is not None:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         self._task = None
+        self._status_task = None
         self._set_connected(False)
+
+    async def _status_publish_loop(self) -> None:
+        while True:
+            try:
+                await queue_service.publish_mqtt_status(self.status())
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                await asyncio.sleep(5)
 
     # -- status (read-only, for the admin panel) ---------------------------
     def status(self) -> Dict[str, Any]:

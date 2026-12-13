@@ -924,7 +924,7 @@ async def _sse_event_generator(request: Request, station_id: int, asset_number: 
 
         except Exception as e:
             consecutive_errors += 1
-            yield f"event: error\ndata: {json.dumps({'detail': str(e)})}\n\n"
+            yield f"event: error\ndata: {json.dumps({'detail': 'Temporary database error while streaming telemetry'})}\n\n"
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
                 yield f"event: close\ndata: {json.dumps({'detail': 'Stream closed after repeated DB errors'})}\n\n"
                 break
@@ -1315,7 +1315,7 @@ async def _sse_live_summary_generator(
             data = await asyncio.to_thread(_fetch)
             yield f"data: {json.dumps(data)}\n\n"
         except Exception as e:
-            yield f"event: error\ndata: {json.dumps({'detail': str(e)})}\n\n"
+            yield f"event: error\ndata: {json.dumps({'detail': 'Temporary error while streaming telemetry'})}\n\n"
         await asyncio.sleep(poll_interval)
 
 

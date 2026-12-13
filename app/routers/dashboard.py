@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, case
 
 from app.database import get_db, settings
-from app.models.models import AlertEvent, Asset, AssetParameter, Station, Division, Zone, Gateway, Telemetry, RTU
+from app.auth_utils import get_current_user
+from app.models.models import AlertEvent, Asset, AssetParameter, Station, Division, Zone, Gateway, Telemetry, RTU, User
 from app.services.statistics_service import statistics_service
 from app.services.redis_service import redis_service
 from app.models.schemas import (
@@ -847,6 +848,7 @@ async def get_performance_report(
     page_number: Optional[int] = Query(1, ge=1, description="Page number"),
     page_size: Optional[int] = Query(50, ge=1, le=500, description="Page size"),
     body: Optional[DashboardEnvelopeBody] = Body(None, description="Annexure F JSON envelope — overrides query params when provided"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -976,6 +978,7 @@ async def get_dashboard_overview(
     zone_id: Optional[str] = Query(None, description="Optional Zone ID"),
     division_id: Optional[str] = Query(None, description="Optional Division ID"),
     station_id: Optional[str] = Query(None, description="Optional Station ID"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -1430,12 +1433,12 @@ async def get_dashboard_overview(
             }
         }
     except Exception as e:
-        logger.error(f"Error generating dashboard overview: {e}")
+        logger.exception(f"Error generating dashboard overview: {e}")
         # Honest empty payload on failure — previously this returned a fully
         # fabricated dashboard which masked outages.
         return {
             "status": False,
-            "message": f"Error generating dashboard overview: {str(e)}",
+            "message": "Error generating dashboard overview",
             "data": {
                 "assetCounts": {},
                 "totalAssets": {"healthy": 0, "predictive": 0, "failure": 0, "total": 0},
@@ -1471,6 +1474,7 @@ def get_performance_overview(
     zone_code: Optional[str] = Query("NR", description="Zone code filter, e.g. NR"),
     division_code: Optional[str] = Query("PRYJ", description="Division code filter, e.g. PRYJ"),
     station_code: Optional[str] = Query(None, description="Station code filter"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -1518,6 +1522,7 @@ def get_mobile_dashboard_summary(
     zone_code: Optional[str] = Query("NR", description="Zone code filter"),
     division_code: Optional[str] = Query("PRYJ", description="Division code filter"),
     station_code: Optional[str] = Query("MJA", description="Station code filter"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """
@@ -1613,6 +1618,7 @@ def get_dashboard_map_pins(
     zone_code: Optional[str] = Query(None, description="Optional Zone Code"),
     division_code: Optional[str] = Query(None, description="Optional Division Code"),
     station_code: Optional[str] = Query(None, description="Optional Station Code"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
     """

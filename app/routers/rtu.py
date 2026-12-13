@@ -23,7 +23,7 @@ from app.models.schemas import (
     RTUChannelHierarchyItem,
     StandardResponse,
 )
-from app.auth_utils import get_current_user
+from app.auth_utils import get_current_user, require_write_access
 
 router = APIRouter(prefix="/rtu", tags=["RTU Management"])
 
@@ -266,7 +266,7 @@ def list_rtus(
 def bulk_create_rtus(
     payload: RTUBulkCreateRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Bulk auto-create N RTUs for a station (e.g. 35 -> RTU-01 to RTU-35).
@@ -474,7 +474,7 @@ def get_rtu_hierarchy(
 def create_rtu(
     payload: RTUCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Atomically provision a new Remote Terminal Unit (RTU) and its Master Cards.
@@ -598,7 +598,7 @@ def update_rtu(
     rtu_id: int,
     payload: RTUUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Update metadata of an RTU (name, location, description, latitude, longitude, is_active) and its linked Master Cards.
@@ -666,7 +666,7 @@ def update_rtu(
 def delete_rtu(
     rtu_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Safe delete an RTU.
@@ -699,7 +699,7 @@ def add_master_card_to_rtu(
     rtu_id: int,
     payload: RTUAddMasterCard,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Add an additional Master Card (Gateway) to an existing RTU.
@@ -754,7 +754,7 @@ def remove_master_card_from_rtu(
     rtu_id: int,
     gateway_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Remove a Master Card from an RTU.

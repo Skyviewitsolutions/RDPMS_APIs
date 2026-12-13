@@ -3,7 +3,7 @@ from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
-from fastapi import Depends, FastAPI, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from app.middleware.api_logger import ApiLoggerMiddleware
@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 
-from app.database import SessionLocal, engine
+from app.database import SessionLocal, engine, settings
 from app.auth_utils import get_current_user, require_admin
 from app.models.models import Base
 from app.routers import zones, divisions, stations, gateway, decode, telemetry, assets, alerts, admin, equipment_room, maintenance, webhook, config, statistics, websocket, sse, realtime, smms_telemetry, dashboard, monitoring, slave_card, performance, channel_assignment, rtu
@@ -23,6 +23,8 @@ from app.services.redis_service import redis_service
 from app.services.database_service import db_service
 from app.services.alert_processor import alert_processor
 from app.services.mqtt_service import mqtt_service
+from app.services.queue_service import queue_service
+from app.services.websocket_manager import websocket_manager
 from app.limiter import limiter
 from slowapi.errors import RateLimitExceeded
 from contextlib import asynccontextmanager
@@ -97,16 +99,27 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Startup default threshold seeding warning: {e}")
 
+    from app.database import settings
+
     await db_service.initialize()
-    scheduler.start()
-    alert_processor_task = asyncio.create_task(alert_processor.start())
-    mqtt_service.start()  # no-op unless MQTT_ENABLED
+    websocket_manager.start_pubsub_listener()
+    if settings.SCHEDULER_ENABLED:
+        scheduler.start()
+    alert_processor_task = None
+    if not settings.QUEUE_ENABLED:
+        alert_processor_task = asyncio.create_task(alert_processor.start())
+    if not settings.MQTT_RUN_IN_WORKER:
+        mqtt_service.start()  # no-op unless MQTT_ENABLED
     yield
     # Shutdown
     await mqtt_service.stop()
-    await alert_processor.stop()
-    await alert_processor_task
-    await scheduler.stop()
+    if alert_processor_task is not None:
+        await alert_processor.stop()
+        await alert_processor_task
+    if settings.SCHEDULER_ENABLED:
+        await scheduler.stop()
+    await websocket_manager.stop_pubsub_listener()
+    await queue_service.close()
     await db_service.close()
     redis_service.close()
 
@@ -116,6 +129,9 @@ app = FastAPI(
     description="Remote Diagnostic and Predictive Maintenance System — RDSO/SPN/257/2025",
     version="1.1.0",
     lifespan=lifespan,
+    docs_url="/docs" if settings.docs_enabled else None,
+    redoc_url="/redoc" if settings.docs_enabled else None,
+    openapi_url="/openapi.json" if settings.docs_enabled else None,
 )
 app.state.limiter = limiter
 
@@ -156,11 +172,10 @@ async def validation_exception_handler(request, exc):
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
-    import traceback
-    traceback.print_exc()
+    logger.exception("Unhandled exception on %s %s: %s", request.method, request.url.path, exc)
     origin = request.headers.get("origin")
     headers = {}
-    if origin:
+    if origin and origin in settings.cors_origins_list:
         headers["Access-Control-Allow-Origin"] = origin
         headers["Access-Control-Allow-Credentials"] = "true"
         headers["Access-Control-Allow-Methods"] = "*"
@@ -169,7 +184,7 @@ async def global_exception_handler(request, exc):
         status_code=500,
         content={
             "status": False,
-            "message": f"Internal Server Error: {str(exc)}"
+            "message": "Internal Server Error",
         },
         headers=headers,
     )
@@ -179,17 +194,7 @@ app.add_middleware(ApiLoggerMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://3.6.93.103:3001",
-        "http://3.6.93.103",
-        "http://3.6.93.103:3000",
-        "http://localhost:3000",
-        "http://localhost:3001",
-        "http://localhost:5173",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:3001",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=settings.cors_origins_list,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -254,6 +259,8 @@ def root():
 
 
 @app.get("/metrics", tags=["Metrics"])
-def metrics():
+def metrics(request: Request):
+    if settings.METRICS_REQUIRE_AUTH:
+        webhook.verify_api_key(request, request.headers.get("X-API-Key"))
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 

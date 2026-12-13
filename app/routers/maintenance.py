@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.auth_utils import require_write_access
 from app.database import get_db
 from app.models.models import MaintenanceMode, Station, Division, Zone, Asset, AlertEvent, AssetTypeMaster
 from app.models.schemas import MaintenanceModeRequest, MaintenanceModeResponse, MaintenanceModeListResponse, AlertEventResponse, StandardResponse
@@ -173,8 +174,8 @@ def list_maintenance_modes(
     }
 
 
-@router.post("", response_model=StandardResponse[MaintenanceModeResponse], status_code=status.HTTP_201_CREATED)
-@router.post("/", response_model=StandardResponse[MaintenanceModeResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False)
+@router.post("", response_model=StandardResponse[MaintenanceModeResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_write_access)])
+@router.post("/", response_model=StandardResponse[MaintenanceModeResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False, dependencies=[Depends(require_write_access)])
 def activate_maintenance_mode(payload: MaintenanceModeRequest, db: Session = Depends(get_db)):
     """Activate maintenance mode for a specific asset."""
     station = db.query(Station).filter(Station.id == payload.station_id).first()
@@ -264,7 +265,7 @@ def download_maintenance_modes(
     )
 
 
-@router.post("/{id}/clear", response_model=StandardResponse[MaintenanceModeResponse])
+@router.post("/{id}/clear", response_model=StandardResponse[MaintenanceModeResponse], dependencies=[Depends(require_write_access)])
 def clear_maintenance_mode(id: int, db: Session = Depends(get_db)):
     """Manually clear/terminate an active or scheduled maintenance mode early."""
     record = db.query(MaintenanceMode).filter(MaintenanceMode.id == id).first()
@@ -282,7 +283,7 @@ def clear_maintenance_mode(id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/check-reminders", response_model=StandardResponse[List[AlertEventResponse]])
+@router.post("/check-reminders", response_model=StandardResponse[List[AlertEventResponse]], dependencies=[Depends(require_write_access)])
 def check_maintenance_reminders(db: Session = Depends(get_db)):
     """
     Check all active maintenance modes and generate reminder alerts if they exceed:
@@ -351,7 +352,7 @@ def check_maintenance_reminders(db: Session = Depends(get_db)):
     }
 
 
-@router.put("/{id}", response_model=StandardResponse[MaintenanceModeResponse])
+@router.put("/{id}", response_model=StandardResponse[MaintenanceModeResponse], dependencies=[Depends(require_write_access)])
 def update_maintenance_mode(id: int, payload: MaintenanceModeRequest, db: Session = Depends(get_db)):
     """Modify a scheduled maintenance mode before activation."""
     record = db.query(MaintenanceMode).filter(MaintenanceMode.id == id).first()
@@ -402,7 +403,7 @@ def update_maintenance_mode(id: int, payload: MaintenanceModeRequest, db: Sessio
     }
 
 
-@router.delete("/{id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_write_access)])
 def delete_maintenance_mode(id: int, db: Session = Depends(get_db)):
     """Cancel/delete a scheduled maintenance mode before activation."""
     record = db.query(MaintenanceMode).filter(MaintenanceMode.id == id).first()

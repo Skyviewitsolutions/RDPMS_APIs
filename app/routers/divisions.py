@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from typing import List
 
+from app.auth_utils import require_admin
 from app.database import get_db
 from app.services.websocket_manager import safe_notify_dashboard
 from app.models.models import Division, Zone
@@ -71,8 +72,8 @@ def get_division(division_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("", response_model=StandardResponse[DivisionResponse], status_code=status.HTTP_201_CREATED)
-@router.post("/", response_model=StandardResponse[DivisionResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False)
+@router.post("", response_model=StandardResponse[DivisionResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_admin)])
+@router.post("/", response_model=StandardResponse[DivisionResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False, dependencies=[Depends(require_admin)])
 def create_division(payload: DivisionCreate, db: Session = Depends(get_db)):
     """Create a new division"""
     zone_id = payload.zone_id
@@ -116,7 +117,7 @@ def create_division(payload: DivisionCreate, db: Session = Depends(get_db)):
     }
 
 
-@router.put("/{division_id}", response_model=StandardResponse[DivisionResponse])
+@router.put("/{division_id}", response_model=StandardResponse[DivisionResponse], dependencies=[Depends(require_admin)])
 def update_division(division_id: int, payload: DivisionUpdate, db: Session = Depends(get_db)):
     """Update a division"""
     division = db.query(Division).filter(Division.id == division_id).first()
@@ -150,7 +151,7 @@ def update_division(division_id: int, payload: DivisionUpdate, db: Session = Dep
     }
 
 
-@router.delete("/{division_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{division_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_admin)])
 def delete_division(division_id: int, db: Session = Depends(get_db)):
     """Delete a division (also deletes related stations)"""
     division = db.query(Division).filter(Division.id == division_id).first()

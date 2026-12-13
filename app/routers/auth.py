@@ -1,3 +1,4 @@
+import logging
 from fastapi import APIRouter, Depends, HTTPException, Request
 from app.limiter import limiter
 from sqlalchemy.orm import Session
@@ -19,6 +20,14 @@ from app.auth_utils import (
 )
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
+security_logger = logging.getLogger("security")
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
 
 
 def _issue_tokens(user: User, db: Session, remember_me: bool = False) -> TokenResponse:
@@ -95,9 +104,19 @@ def login(request: Request, payload: UserLoginRequest, db: Session = Depends(get
     user = db.query(User).filter(User.employee_id == payload.employee_id).first()
 
     if not user or not verify_password(payload.password, user.hashed_password):
+        security_logger.warning(
+            "Failed login attempt employee_id=%s ip=%s",
+            payload.employee_id,
+            _client_ip(request),
+        )
         raise HTTPException(status_code=401, detail="Invalid employee ID or password")
 
     if not user.is_active:
+        security_logger.warning(
+            "Disabled account login attempt employee_id=%s ip=%s",
+            payload.employee_id,
+            _client_ip(request),
+        )
         raise HTTPException(status_code=403, detail="Account is deactivated. Contact admin.")
 
     tokens = _issue_tokens(user, db, payload.remember_me)
@@ -141,6 +160,10 @@ def refresh(request: Request, payload: RefreshTokenRequest, db: Session = Depend
         or refresh_token.revoked_at is not None
         or refresh_token.expires_at <= datetime.utcnow()
     ):
+        security_logger.warning(
+            "Invalid or expired refresh token attempt ip=%s",
+            _client_ip(request),
+        )
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
 
     user = db.query(User).filter(User.id == refresh_token.user_id).first()
@@ -214,11 +237,29 @@ def change_my_password(
 ):
     """Change the logged in user's password."""
     if not verify_password(payload.current_password, current_user.hashed_password):
+        security_logger.warning(
+            "Failed password change (wrong current password) employee_id=%s ip=%s",
+            current_user.employee_id,
+            _client_ip(request),
+        )
         raise HTTPException(status_code=400, detail="Current password is incorrect")
     if payload.new_password != payload.confirm_new_password:
         raise HTTPException(status_code=400, detail="New passwords do not match")
-    current_user.hashed_password = hash_password(payload.new_password)
+    now = datetime.utcnow()
+    db_user = db.query(User).filter(User.id == current_user.id).first()
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
+    db_user.hashed_password = hash_password(payload.new_password)
+    db.query(RefreshToken).filter(
+        RefreshToken.user_id == db_user.id,
+        RefreshToken.revoked_at.is_(None),
+    ).update({"revoked_at": now}, synchronize_session=False)
     db.commit()
-    db.refresh(current_user)
+    db.refresh(db_user)
+    security_logger.info(
+        "Password changed and active refresh tokens revoked employee_id=%s ip=%s",
+        current_user.employee_id,
+        _client_ip(request),
+    )
     return {"status": True, "message": "Success", "data": None}
 

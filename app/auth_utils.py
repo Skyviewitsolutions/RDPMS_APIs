@@ -3,17 +3,28 @@ from jose import JWTError, jwt
 from datetime import datetime, timedelta
 from typing import Optional
 import hashlib
+import hmac
+import logging
 import secrets
 from fastapi import HTTPException, Depends, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from app.database import get_db, settings
+
+security_logger = logging.getLogger("security")
 
 SECRET_KEY = settings.SECRET_KEY
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 480   # 8 hours — prevents random logout during working day
+ACCESS_TOKEN_EXPIRE_MINUTES = settings.ACCESS_TOKEN_EXPIRE_MINUTES
 REFRESH_TOKEN_EXPIRE_DAYS = 7       # 7 days refresh token window
 REMEMBER_ME_EXPIRE_DAYS = 30        # 30 days if remember_me=true
+
+
+def constant_time_equals(provided: Optional[str], expected: Optional[str]) -> bool:
+    """Compare secrets in constant time; returns False if either value is empty."""
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security_scheme = HTTPBearer(auto_error=False)
@@ -62,7 +73,7 @@ def get_current_user(
     except JWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
-    user = db.query(User).filter(User.employee_id == employee_id).first()
+    user = db.query(User).options(joinedload(User.role)).filter(User.employee_id == employee_id).first()
     if not user or not user.is_active:
         raise HTTPException(status_code=401, detail="User not found or inactive")
     return user
@@ -88,7 +99,7 @@ def get_user_from_token_optional(token: str, db: Session):
     except JWTError:
         return None
 
-    user = db.query(User).filter(User.employee_id == employee_id).first()
+    user = db.query(User).options(joinedload(User.role)).filter(User.employee_id == employee_id).first()
     if not user or not user.is_active:
         return None
     return user
@@ -121,6 +132,7 @@ def extract_ws_token(websocket) -> Optional[str]:
 # privilege. 1=HQ_ADMIN, 2=HQ_MONITOR, 3=DIVISION_ADMIN, 4=DIVISION_ENGINEER,
 # 5=STATION_MASTER, 6=MAINTENANCE_ENGINEER, 7=GUEST, 8=AUDITOR.
 ADMIN_MAX_LEVEL = 3
+WRITE_MAX_LEVEL = 6
 
 def _role_level(user) -> int:
     """Resolve a user's privilege level. Users without a resolvable role are
@@ -130,25 +142,24 @@ def _role_level(user) -> int:
     return level if isinstance(level, int) else 99
 
 
-def require_admin(current_user=Depends(get_current_user)):
-    """Dependency: allow only administrative roles (level <= ADMIN_MAX_LEVEL).
-    Any authenticated user passes plain get_current_user; this adds the role
-    gate for management endpoints."""
-    if _role_level(current_user) > ADMIN_MAX_LEVEL:
-        raise HTTPException(
-            status_code=403,
-            detail="Insufficient role privileges for this operation"
-        )
-    return current_user
-
-
 def require_min_level(max_level: int):
     """Dependency factory: allow roles with level <= max_level."""
     def dep(current_user=Depends(get_current_user)):
-        if _role_level(current_user) > max_level:
+        level = _role_level(current_user)
+        if level > max_level:
+            security_logger.warning(
+                "RBAC denied employee_id=%s role_level=%s required_max=%s",
+                getattr(current_user, "employee_id", None),
+                level,
+                max_level,
+            )
             raise HTTPException(
                 status_code=403,
                 detail="Insufficient role privileges for this operation"
             )
         return current_user
     return dep
+
+
+require_admin = require_min_level(ADMIN_MAX_LEVEL)
+require_write_access = require_min_level(WRITE_MAX_LEVEL)

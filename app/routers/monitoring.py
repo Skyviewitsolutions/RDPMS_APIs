@@ -50,9 +50,23 @@ async def system_health(
     # WebSocket connections
     ws_connections = websocket_manager.get_connection_count()
     
-    # Alert processor health
-    alert_processor_healthy = alert_processor.is_running
-    
+    # Alert processor & Queue health
+    from app.database import settings
+    from app.services.queue_service import queue_service
+
+    queue_status = queue_service.get_queue_status() if settings.QUEUE_ENABLED else {
+        "enabled": False,
+        "worker_alive": False,
+        "total_stream_length": 0,
+        "total_pending": 0,
+        "dlq_length": 0,
+    }
+    alert_processor_healthy = (
+        bool(queue_status.get("worker_alive"))
+        if settings.QUEUE_ENABLED
+        else alert_processor.is_running
+    )
+
     # Last sync results
     sync_results = await redis_service.get_sync_results()
 
@@ -68,7 +82,8 @@ async def system_health(
                 "redis": {"status": "healthy" if redis_healthy else "unhealthy", "is_fallback": redis_service.is_fallback},
                 "websocket": {"connections": ws_connections},
                 "alert_processor": {"status": "running" if alert_processor_healthy else "stopped"},
-                "scheduler": {"status": "running"}
+                "queue": queue_status,
+                "scheduler": {"status": "running" if settings.SCHEDULER_ENABLED else "disabled"}
             },
             "last_sync": sync_results
         }

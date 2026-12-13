@@ -619,11 +619,11 @@ class ChannelAssignmentService:
         try:
             db.commit()
             db.refresh(target_record)
-        except IntegrityError as e:
+        except IntegrityError:
             db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Database constraint violation while saving channel assignment: {str(e.orig) if hasattr(e, 'orig') else str(e)}",
+                detail="Conflict while saving channel assignment (duplicate or invalid reference).",
             )
 
         return build_assignment_response(target_record, db)
@@ -709,11 +709,11 @@ class ChannelAssignmentService:
         try:
             db.commit()
             db.refresh(ap)
-        except IntegrityError as e:
+        except IntegrityError:
             db.rollback()
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"Database constraint violation on update: {str(e.orig) if hasattr(e, 'orig') else str(e)}",
+                detail="Conflict while updating channel assignment (duplicate or invalid reference).",
             )
 
         return build_assignment_response(ap, db)

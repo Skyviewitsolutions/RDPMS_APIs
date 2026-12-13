@@ -28,6 +28,14 @@ class Settings(BaseSettings):
     SMMS_API_KEY: str = ""  # optional: only needed when SMMS integration is enabled
     VENDOR_CODE: str = "XYZ"
     VENDOR_NAME: str = "XYZ Signalling Ltd"
+    ENVIRONMENT: str = "development"
+    EXPOSE_API_DOCS: bool = True
+    METRICS_REQUIRE_AUTH: bool = False
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
+    CORS_ALLOW_ORIGINS: str = (
+        "http://localhost:3000,http://localhost:3001,http://localhost:5173,"
+        "http://127.0.0.1:3000,http://127.0.0.1:3001,http://127.0.0.1:5173"
+    )
 
     # Redis config settings loaded from .env
     REDIS_URL: Optional[str] = None
@@ -71,6 +79,28 @@ class Settings(BaseSettings):
     # shared-subscription group; only needed with more than one backend instance
     MQTT_SHARED_GROUP: str = ""
     MQTT_MAX_PAYLOAD_BYTES: int = 2_000_000
+    # When True, MQTT subscriber runs only in the dedicated queue worker process
+    # rather than inside each HTTP web worker (prevents ClientId fights on AWS IoT Core).
+    MQTT_RUN_IN_WORKER: bool = False
+    # Control whether TaskScheduler background loops run in the web process.
+    SCHEDULER_ENABLED: bool = True
+
+    # ── Redis Streams Queue & Batch Worker (500k+ msg/day) ───────────────────
+    QUEUE_ENABLED: bool = False
+    QUEUE_HTTP_WEBHOOKS: bool = True
+    QUEUE_SHARDS: int = 8
+    QUEUE_BATCH_SIZE: int = 500
+    QUEUE_FLUSH_MS: int = 200
+    QUEUE_MAX_RETRIES: int = 3
+    QUEUE_STREAM_MAXLEN: int = 100000
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        return [o.strip() for o in (self.CORS_ALLOW_ORIGINS or "").split(",") if o.strip()]
+
+    @property
+    def docs_enabled(self) -> bool:
+        return bool(self.EXPOSE_API_DOCS) and self.ENVIRONMENT.strip().lower() != "production"
 
     @property
     def database_url(self) -> str:
@@ -127,6 +157,17 @@ def validate_security_settings() -> None:
                 "MQTT is enabled without credentials or a client certificate — "
                 "make sure the broker restricts who may publish to the ingestion topics"
             )
+
+    if settings.QUEUE_ENABLED:
+        import os
+        if not (settings.REDIS_URL or "").strip() and not os.getenv("REDIS_HOST"):
+            errors.append("QUEUE_ENABLED is true but neither REDIS_URL nor REDIS_HOST is configured")
+        if settings.QUEUE_SHARDS < 1:
+            errors.append("QUEUE_SHARDS must be >= 1")
+        if settings.QUEUE_BATCH_SIZE < 1:
+            errors.append("QUEUE_BATCH_SIZE must be >= 1")
+        if settings.QUEUE_MAX_RETRIES < 0:
+            errors.append("QUEUE_MAX_RETRIES must be >= 0")
 
     for w in warnings:
         print(f"WARNING: {w}")

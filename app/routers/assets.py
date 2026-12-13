@@ -14,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.auth_utils import require_write_access
 from app.database import get_db
 from app.services.websocket_manager import safe_notify_dashboard
 from app.models.models import AssetInventory, Division, Threshold, Station, Zone, AssetTypeMaster, Asset, Gateway, AssetParameter, Role
@@ -854,7 +855,7 @@ def list_asset_inventory(
     }
 
 
-@router.post("/inventory", response_model=StandardResponse[AssetInventoryResponse], status_code=status.HTTP_201_CREATED)
+@router.post("/inventory", response_model=StandardResponse[AssetInventoryResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_write_access)])
 def create_asset_inventory(payload: AssetInventoryCreate, db: Session = Depends(get_db)):
     """Create a raw asset inventory record."""
     if payload.asset_type_hex.upper() not in ASSET_TYPE_MAP:
@@ -891,7 +892,7 @@ def create_asset_inventory(payload: AssetInventoryCreate, db: Session = Depends(
     }
 
 
-@router.put("/inventory/{inventory_id}", response_model=StandardResponse[AssetInventoryResponse])
+@router.put("/inventory/{inventory_id}", response_model=StandardResponse[AssetInventoryResponse], dependencies=[Depends(require_write_access)])
 def update_asset_inventory(
     inventory_id: int,
     payload: AssetInventoryUpdate,
@@ -938,7 +939,7 @@ def update_asset_inventory(
     }
 
 
-@router.delete("/inventory/{inventory_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/inventory/{inventory_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_write_access)])
 def delete_asset_inventory(inventory_id: int, db: Session = Depends(get_db)):
     """Delete a raw asset inventory record."""
     record = db.query(AssetInventory).filter(AssetInventory.id == inventory_id).first()
@@ -990,7 +991,7 @@ def get_threshold(threshold_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/thresholds", response_model=StandardResponse[ThresholdResponse], status_code=status.HTTP_201_CREATED)
+@router.post("/thresholds", response_model=StandardResponse[ThresholdResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_write_access)])
 def create_threshold(payload: ThresholdCreate, db: Session = Depends(get_db)):
     """
     Create a new threshold.
@@ -1051,7 +1052,7 @@ def create_threshold(payload: ThresholdCreate, db: Session = Depends(get_db)):
     }
 
 
-@router.put("/thresholds/{threshold_id}", response_model=StandardResponse[ThresholdResponse])
+@router.put("/thresholds/{threshold_id}", response_model=StandardResponse[ThresholdResponse], dependencies=[Depends(require_write_access)])
 def update_threshold(threshold_id: int, payload: ThresholdUpdate, db: Session = Depends(get_db)):
     """Update threshold values."""
     t = db.query(Threshold).filter(Threshold.id == threshold_id).first()
@@ -1071,7 +1072,7 @@ def update_threshold(threshold_id: int, payload: ThresholdUpdate, db: Session = 
     }
 
 
-@router.delete("/thresholds/{threshold_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/thresholds/{threshold_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_write_access)])
 def delete_threshold(threshold_id: int, db: Session = Depends(get_db)):
     """Delete a threshold."""
     t = db.query(Threshold).filter(Threshold.id == threshold_id).first()
@@ -1475,8 +1476,8 @@ def get_asset(asset_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.post("", response_model=StandardResponse[AssetResponse], status_code=status.HTTP_201_CREATED)
-@router.post("/", response_model=StandardResponse[AssetResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False)
+@router.post("", response_model=StandardResponse[AssetResponse], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_write_access)])
+@router.post("/", response_model=StandardResponse[AssetResponse], status_code=status.HTTP_201_CREATED, include_in_schema=False, dependencies=[Depends(require_write_access)])
 def create_asset(payload: AssetCreate, db: Session = Depends(get_db)):
     """
     Register a new physical asset instance.
@@ -1540,7 +1541,7 @@ def create_asset(payload: AssetCreate, db: Session = Depends(get_db)):
     }
 
 
-@router.post("/bulk", response_model=StandardResponse[List[AssetResponse]], status_code=status.HTTP_201_CREATED)
+@router.post("/bulk", response_model=StandardResponse[List[AssetResponse]], status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_write_access)])
 def create_assets_bulk(payload: List[AssetCreate], db: Session = Depends(get_db)):
     """
     Register multiple physical asset instances in a single request.
@@ -1621,9 +1622,9 @@ def create_assets_bulk(payload: List[AssetCreate], db: Session = Depends(get_db)
 
     try:
         db.commit()
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error during bulk insert: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error during asset bulk insert")
 
     for asset in created_assets:
         db.refresh(asset)
@@ -1636,7 +1637,7 @@ def create_assets_bulk(payload: List[AssetCreate], db: Session = Depends(get_db)
     }
 
 
-@router.put("/{asset_id}", response_model=StandardResponse[AssetResponse])
+@router.put("/{asset_id}", response_model=StandardResponse[AssetResponse], dependencies=[Depends(require_write_access)])
 def update_asset(
     asset_id: int,
     payload: AssetUpdate,
@@ -1696,7 +1697,7 @@ def update_asset(
     }
 
 
-@router.delete("/{asset_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{asset_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_write_access)])
 def delete_asset(asset_id: int, db: Session = Depends(get_db)):
     """Permanently delete a physical asset record."""
     record = db.query(Asset).filter(Asset.id == asset_id).first()
@@ -1807,7 +1808,7 @@ def get_asset_parameter(asset_parameter_id: int, db: Session = Depends(get_db)):
     }
 
 
-@router.put("/parameters/configure/{asset_parameter_id}", response_model=StandardResponse[AssetParameterResponse])
+@router.put("/parameters/configure/{asset_parameter_id}", response_model=StandardResponse[AssetParameterResponse], dependencies=[Depends(require_write_access)])
 def assign_asset_parameter(
     asset_parameter_id: int,
     payload: AssetParameterUpdate,
@@ -1855,7 +1856,7 @@ def assign_asset_parameter(
     }
 
 
-@router.delete("/parameters/configure/{asset_parameter_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/parameters/configure/{asset_parameter_id}", status_code=status.HTTP_204_NO_CONTENT, dependencies=[Depends(require_write_access)])
 def delete_asset_parameter(asset_parameter_id: int, db: Session = Depends(get_db)):
     """
     Delete a discovered para_id mapping — e.g. to clean up a stale/incorrect

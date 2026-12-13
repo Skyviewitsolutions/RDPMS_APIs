@@ -244,11 +244,11 @@ async def send_initial_telemetry(
             }))
         
     except Exception as e:
-        logger.error(f"Error sending initial telemetry: {e}")
+        logger.exception(f"Error sending initial telemetry: {e}")
         try:
             await websocket.send_text(json.dumps({
                 "type": "error",
-                "message": f"Error loading initial data: {str(e)}"
+                "message": "Error loading initial telemetry data"
             }))
         except Exception:
             pass

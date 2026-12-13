@@ -167,6 +167,9 @@ class SlaveCard(Base):
 
 class Telemetry(Base):
     __tablename__ = "telemetry"
+    __table_args__ = (
+        UniqueConstraint("gateway_id", "para_id", "prt", "prv", name="uq_telemetry_gateway_para_prt_prv"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     gateway_id = Column(Integer, ForeignKey("gateways.id"), nullable=False)

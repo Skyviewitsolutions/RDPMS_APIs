@@ -4,12 +4,14 @@ from typing import Optional, List
 from datetime import datetime
 from sqlalchemy.orm import Session
 
+from app.auth_utils import constant_time_equals
 from app.database import get_db, settings
 from app.models.models import Station, Division, Zone, Asset, AssetParameter, Telemetry, Gateway
 from app.services.redis_service import redis_service
 from app.services.parameter_config_service import param_config_service
 import logging
 logger = logging.getLogger("smms_telemetry")
+security_logger = logging.getLogger("security")
 
 router = APIRouter(prefix="/api/smms", tags=["SMMS Telemetry"])
 
@@ -32,8 +34,11 @@ async def get_asset_telemetry(
     If smms_asset_code is not provided, returns telemetry for all assets at the station.
     If para_ids is not provided, returns all parameters.
     """
-    # Validate API key
-    if x_api_key != settings.SMMS_API_KEY:
+    # Validate API key (fail closed when SMMS_API_KEY is unset)
+    if not (settings.SMMS_API_KEY or "").strip():
+        raise HTTPException(status_code=503, detail="SMMS integration is not configured")
+    if not constant_time_equals(x_api_key, settings.SMMS_API_KEY):
+        security_logger.warning("SMMS invalid API key attempt station=%s", sc)
         raise HTTPException(status_code=401, detail="Invalid API Key")
     
     # Validate station

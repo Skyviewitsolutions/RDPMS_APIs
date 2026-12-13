@@ -32,17 +32,37 @@ API_LOGGING_ENABLED = os.getenv("API_LOGGING_ENABLED", "true").lower() == "true"
 SKIP_ENDPOINTS = {"/", "/docs", "/openapi.json", "/redoc", "/metrics"}
 SKIP_PREFIXES  = ("/telemetry/live", "/sse", "/ws", "/_next", "/static")
 
-# Mask sensitive fields in request body
-SENSITIVE_FIELDS = {"password", "confirm_password", "new_password",
-                    "current_password", "confirm_new_password", "refresh_token"}
+# Endpoints whose response bodies contain secrets/tokens that must never be logged
+SENSITIVE_AUTH_PATHS = {
+    "/auth/login",
+    "/auth/refresh",
+    "/auth/register",
+    "/auth/logout",
+    "/auth/change-password",
+}
+
+# Mask sensitive fields in request/response JSON bodies
+SENSITIVE_FIELDS = {
+    "password",
+    "confirm_password",
+    "new_password",
+    "current_password",
+    "confirm_new_password",
+    "refresh_token",
+    "access_token",
+    "token",
+    "api_key",
+}
 
 
-def _mask_sensitive(data: dict) -> dict:
-    """Replace sensitive field values with '***'."""
+def _mask_sensitive(data):
+    """Recursively replace sensitive field values with '***'."""
+    if isinstance(data, list):
+        return [_mask_sensitive(item) for item in data]
     if not isinstance(data, dict):
         return data
     return {
-        k: "***" if k.lower() in SENSITIVE_FIELDS else v
+        k: "***" if str(k).lower() in SENSITIVE_FIELDS else _mask_sensitive(v)
         for k, v in data.items()
     }
 
@@ -103,7 +123,14 @@ class ApiLoggerMiddleware(BaseHTTPMiddleware):
             async for chunk in response.body_iterator:
                 resp_body_bytes += chunk
 
-            response_body_text = resp_body_bytes.decode("utf-8")[:2000]  # truncate at 2000 chars
+            if path in SENSITIVE_AUTH_PATHS:
+                response_body_text = "[REDACTED_AUTH_RESPONSE]"
+            else:
+                try:
+                    parsed_resp = json.loads(resp_body_bytes.decode("utf-8"))
+                    response_body_text = json.dumps(_mask_sensitive(parsed_resp))[:2000]
+                except Exception:
+                    response_body_text = resp_body_bytes.decode("utf-8", errors="replace")[:2000]
 
             # Rebuild the response since we consumed the body iterator
             from starlette.responses import Response as StarletteResponse

@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.auth_utils import get_current_user
+from app.auth_utils import get_current_user, require_write_access
 from app.models.models import User, Zone, Division, Station, Gateway, SlaveCard, Asset, AssetParameter
 from app.models.schemas import (
     StandardResponse,
@@ -54,7 +54,7 @@ def _build_asset_mapping_item(ap: AssetParameter) -> AssetMappingItemResponse:
 def map_asset_parameter(
     payload: AssetMappingAssignRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Phase 2: Signalling Asset Mapping.
@@ -102,7 +102,7 @@ def map_asset_parameter(
 def unmap_asset_parameter(
     payload: AssetMappingUnassignRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Phase 2: Signalling Asset Mapping.
@@ -283,7 +283,7 @@ def list_channel_assignments(
 def create_channel_assignment(
     payload: ChannelAssignmentCreate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Create a new channel assignment or reuse an existing unassigned channel row.
@@ -325,7 +325,7 @@ def update_channel_assignment(
     assignment_id: int,
     payload: ChannelAssignmentUpdate,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """Update an existing channel assignment (asset mapping, location box, etc.)."""
     data = ChannelAssignmentService.update_assignment(
@@ -345,7 +345,7 @@ def update_channel_assignment(
 def delete_channel_assignment(
     assignment_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_write_access),
 ):
     """
     Unassign an assignment, setting asset_id and location to null so the channel

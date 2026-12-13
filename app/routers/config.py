@@ -2,7 +2,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from typing import List, Optional, Any
 
-from app.auth_utils import get_current_user
+from app.auth_utils import get_current_user, require_admin
 from app.services.parameter_config_service import param_config_service
 from app.models.database_models import ParameterConfig
 from app.models.schemas import StandardResponse
@@ -48,7 +48,7 @@ async def get_parameter_config(
 @router.post("/parameters", response_model=StandardResponse[Any])
 async def create_parameter_config(
     config: ParameterConfig,
-    current_user: dict = Depends(get_current_user)
+    current_user: dict = Depends(require_admin)
 ):
     """Create or update a parameter configuration"""
     try:
@@ -59,6 +59,6 @@ async def create_parameter_config(
             "data": None
         }
     except Exception as e:
-        logger.error(f"Error saving parameter config: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"Error saving parameter config: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error saving parameter config")
 

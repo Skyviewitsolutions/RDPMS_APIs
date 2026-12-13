@@ -37,8 +37,24 @@ router = APIRouter(prefix="/admin", tags=["Admin — User Management & RBAC"])
 @router.get("/mqtt/status")
 def get_mqtt_status():
     """Read-only MQTT ingestion status (counters reset on restart)."""
+    from app.database import settings
     from app.services.mqtt_service import mqtt_service  # lazy: keeps admin import light
+
+    if settings.MQTT_RUN_IN_WORKER and settings.QUEUE_ENABLED:
+        from app.services.queue_service import queue_service
+
+        published = queue_service.get_published_mqtt_status()
+        if published is not None:
+            return {"status": True, "message": "Success", "data": published}
     return {"status": True, "message": "Success", "data": mqtt_service.status()}
+
+
+@router.get("/queue/status")
+def get_queue_status():
+    """Read-only Redis Streams ingestion queue depth, pending lag, DLQ, and worker status."""
+    from app.services.queue_service import queue_service
+
+    return {"status": True, "message": "Success", "data": queue_service.get_queue_status()}
 
 
 # ── Helper ────────────────────────────────────────────────────────────────────
@@ -672,7 +688,7 @@ def seed_database():
         seed()
         return {"status": True, "message": "Success", "data": None}
     except Exception as e:
-        return {"status": False, "message": f"Seeding failed: {str(e)}", "data": None}
+        return {"status": False, "message": "Database seeding failed", "data": None}
 
 
 # ── API Logs ──────────────────────────────────────────────────────────────────
