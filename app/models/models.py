@@ -711,3 +711,18 @@ class ApiLog(Base):
     response_time_ms= Column(Integer, nullable=True)               # milliseconds
     error_detail    = Column(Text, nullable=True)                  # exception message if any
     created_at      = Column(DateTime, default=lambda: datetime.now(UTC), index=True)
+
+class BackendLicense(Base):
+    __tablename__ = "backend_licenses"
+
+    id = Column(Integer, primary_key=True, index=True)
+    key_id = Column(String(64), unique=True, nullable=False, index=True)
+    key_hash = Column(String(64), unique=True, nullable=False, index=True)
+    days = Column(Integer, nullable=False)
+    issued_to = Column(String(120), nullable=True)
+    notes = Column(String(255), nullable=True)
+    issued_at = Column(DateTime, nullable=False)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    unlocked_at = Column(DateTime, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False, index=True)
+    revoked_reason = Column(String(120), nullable=True)

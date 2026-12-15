@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     QUEUE_FLUSH_MS: int = 200
     QUEUE_MAX_RETRIES: int = 3
     QUEUE_STREAM_MAXLEN: int = 100000
+    # ── Encrypted Backend License Gate ───────────────────────────────────────
+    LICENSE_ENFORCEMENT_ENABLED: bool = False
+    LICENSE_ENCRYPTION_KEY: str = ""
+    LICENSE_MASTER_KEY: str = ""
+    LICENSE_ALLOW_GENERATE_ENDPOINT: bool = True
+    LICENSE_LOCK_WEBHOOKS: bool = False
 
     @property
     def cors_origins_list(self) -> list[str]:
@@ -168,7 +174,16 @@ def validate_security_settings() -> None:
             errors.append("QUEUE_BATCH_SIZE must be >= 1")
         if settings.QUEUE_MAX_RETRIES < 0:
             errors.append("QUEUE_MAX_RETRIES must be >= 0")
-
+            
+    if settings.LICENSE_ENFORCEMENT_ENABLED:
+        enc_key = (settings.LICENSE_ENCRYPTION_KEY or "").strip()
+        master_key = (settings.LICENSE_MASTER_KEY or "").strip()
+        if not enc_key or enc_key.lower() in _KNOWN_BAD_SECRETS or len(enc_key) < 32:
+            errors.append("LICENSE_ENFORCEMENT_ENABLED is true but LICENSE_ENCRYPTION_KEY is missing or < 32 chars")
+        if settings.LICENSE_ALLOW_GENERATE_ENDPOINT and (
+            not master_key or master_key.lower() in _KNOWN_BAD_SECRETS or len(master_key) < 32
+        ):
+            errors.append("LICENSE_ALLOW_GENERATE_ENDPOINT is true but LICENSE_MASTER_KEY is missing or < 32 chars")
     for w in warnings:
         print(f"WARNING: {w}")
 

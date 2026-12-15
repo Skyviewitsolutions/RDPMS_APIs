@@ -6,6 +6,8 @@ from alembic.config import Config
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from app.middleware.license_gate import LicenseGateMiddleware
+from app.routers import license as license_router
 from app.middleware.api_logger import ApiLoggerMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -191,7 +193,7 @@ async def global_exception_handler(request, exc):
 
 # API request/response logger — disable via API_LOGGING_ENABLED=false in .env once stable
 app.add_middleware(ApiLoggerMiddleware)
-
+app.add_middleware(LicenseGateMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
@@ -238,6 +240,7 @@ app.include_router(smms_telemetry.router)
 app.include_router(dashboard.router)
 app.include_router(performance.router, dependencies=protected_route)
 app.include_router(monitoring.router)
+app.include_router(license_router.router)
 # ── Decode utilities ──────────────────────────────────────────────────────────
 app.include_router(decode.router, dependencies=protected_route)
 app.include_router(config.router, dependencies=protected_route)
