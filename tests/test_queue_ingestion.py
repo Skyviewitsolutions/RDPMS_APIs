@@ -342,3 +342,37 @@ def test_admin_queue_status_endpoint(queue_db, monkeypatch):
     assert body["status"] is True
     assert body["data"]["shards_configured"] == 8
     assert body["data"]["worker_alive"] is True
+
+
+@pytest.mark.anyio
+async def test_mqtt_static_topic_jars_queues_and_validates(monkeypatch):
+    enqueued: List[Tuple[str, Dict[str, Any], str, str]] = []
+
+    async def fake_enqueue(kind: str, payload_dict: Dict[str, Any], stngw_id: str, source: str = "mqtt", rqi=None):
+        enqueued.append((kind, payload_dict, stngw_id, source))
+        return "2-0"
+
+    monkeypatch.setattr(settings, "QUEUE_ENABLED", True)
+    monkeypatch.setattr(queue_service, "enqueue_ingestion", fake_enqueue)
+
+    # Exact payload format from client AWS IoT Core test screenshot
+    body = json.dumps([
+        {
+            "imei": "866738083745578",
+            "stngw_id": "00112233",
+            "parameters": [
+                {"para_id": "00000000", "prv": [5.2], "prt": ["16-12-2026 16:36:53.000"]}
+            ],
+        }
+    ]).encode()
+
+    status = await mqtt_mod.process_message("JARS/RDPMS/JARS", body)
+    assert status == "ok"
+    assert len(enqueued) == 1
+    assert enqueued[0][0] == "fixed"
+    assert enqueued[0][2] == "00112233"
+    assert enqueued[0][3] == "mqtt"
+    assert "JARS/RDPMS/JARS" in mqtt_mod.mqtt_service._subscriptions()
+
+    unknown_status = await mqtt_mod.process_message("UNKNOWN/TEST/TOPIC", body)
+    assert unknown_status == "bad_topic"

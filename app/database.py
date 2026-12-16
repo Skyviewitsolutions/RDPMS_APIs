@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     MQTT_TOPIC_TEMPLATE: str = "rdpms/{stngw_id}/{kind}"
     # optional JSON renaming a kind in the topic, e.g. {"fixed": "parameters/fixed"}
     MQTT_KIND_NAMES: Dict[str, str] = {}
+    # optional static MQTT topics without placeholders mapped to a kind, e.g. {"JARS/RDPMS/JARS": "fixed"}
+    MQTT_STATIC_TOPICS: Dict[str, str] = {"JARS/RDPMS/JARS": "fixed"}
     MQTT_QOS: int = 1
     # shared-subscription group; only needed with more than one backend instance
     MQTT_SHARED_GROUP: str = ""
@@ -157,7 +159,7 @@ def validate_security_settings() -> None:
         if settings.MQTT_QOS not in (0, 1, 2):
             errors.append("MQTT_QOS must be 0, 1 or 2")
         from app.services.mqtt_service import validate_topic_config  # lazy: avoids import cycle
-        errors.extend(validate_topic_config(settings.MQTT_TOPIC_TEMPLATE, settings.MQTT_KIND_NAMES))
+        errors.extend(validate_topic_config(settings.MQTT_TOPIC_TEMPLATE, settings.MQTT_KIND_NAMES, settings.MQTT_STATIC_TOPICS))
         if not settings.MQTT_USERNAME and not settings.MQTT_TLS_CLIENT_CERT:
             warnings.append(
                 "MQTT is enabled without credentials or a client certificate — "

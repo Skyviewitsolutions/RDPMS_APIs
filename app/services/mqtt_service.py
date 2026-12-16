@@ -87,10 +87,15 @@ def _bad_topic_text(text: str) -> bool:
     )
 
 
-def validate_topic_config(template: str, kind_names: Optional[Mapping[str, str]] = None) -> List[str]:
+def validate_topic_config(
+    template: str,
+    kind_names: Optional[Mapping[str, str]] = None,
+    static_topics: Optional[Mapping[str, str]] = None,
+) -> List[str]:
     """Return a list of problems with the topic settings (empty = valid)."""
     errors: List[str] = []
     kind_names = kind_names or {}
+    static_topics = static_topics or {}
 
     for placeholder in ("{stngw_id}", "{kind}"):
         if template.count(placeholder) != 1:
@@ -115,6 +120,13 @@ def validate_topic_config(template: str, kind_names: Optional[Mapping[str, str]]
     effective = {k: (kind_names.get(k) or k) for k in KINDS}
     if len(set(effective.values())) != len(effective):
         errors.append("MQTT_KIND_NAMES: two kinds resolve to the same topic name")
+
+    for raw_topic, kind in static_topics.items():
+        t = (raw_topic or "").strip()
+        if _bad_topic_text(t) or "{" in t or "}" in t or t.startswith("$"):
+            errors.append(f"MQTT_STATIC_TOPICS key {raw_topic!r} is not a valid concrete MQTT topic")
+        if kind not in _ROUTES:
+            errors.append(f"MQTT_STATIC_TOPICS[{raw_topic!r}]={kind!r} is unknown; valid kinds: {', '.join(KINDS)}")
     return errors
 
 
@@ -156,12 +168,17 @@ def parse_topic(
     topic: str,
     template: Optional[str] = None,
     kind_names: Optional[Mapping[str, str]] = None,
+    static_topics: Optional[Mapping[str, str]] = None,
 ) -> Optional[tuple]:
-    """Return (stngw_id, kind) for an ingestion topic, or None if it isn't one."""
+    """Return (stngw_id_or_None, kind) for an ingestion topic, or None if it isn't one."""
     for route in topic_routes(template, kind_names):
         m = route.pattern.match(topic)
         if m:
             return m.group(1).upper(), route.kind
+    resolved_static = settings.MQTT_STATIC_TOPICS if static_topics is None else static_topics
+    kind = resolved_static.get(topic)
+    if kind in _ROUTES:
+        return None, kind
     return None
 
 
@@ -220,33 +237,35 @@ async def process_message(topic: str, raw: bytes) -> str:
         stats.unknown_topic_messages += 1
         return "bad_topic"
     topic_gw, kind = parsed
+    effective_gw: Optional[str] = topic_gw
 
     def done(status: str) -> str:
         mqtt_messages.labels(kind, status).inc()
-        stats.record(kind, status, topic_gw)
+        stats.record(kind, status, effective_gw)
         return status
 
     if len(raw) > settings.MQTT_MAX_PAYLOAD_BYTES:
-        logger.warning(f"GW: {topic_gw} | {kind}: payload of {len(raw)} bytes exceeds limit, dropped")
+        logger.warning(f"GW: {topic_gw or 'static'} | {kind}: payload of {len(raw)} bytes exceeds limit, dropped")
         return done("too_large")
 
     try:
         data = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
-        logger.warning(f"GW: {topic_gw} | {kind}: invalid JSON, dropped ({exc})")
+        logger.warning(f"GW: {topic_gw or 'static'} | {kind}: invalid JSON, dropped ({exc})")
         return done("bad_json")
 
     try:
         payload = _ADAPTERS[kind].validate_python(data)
     except ValidationError as exc:
-        logger.warning(f"GW: {topic_gw} | {kind}: payload failed validation, dropped: {exc.errors(include_url=False)}")
+        logger.warning(f"GW: {topic_gw or 'static'} | {kind}: payload failed validation, dropped: {exc.errors(include_url=False)}")
         return done("invalid")
 
     if isinstance(payload, list) and not payload:
-        logger.warning(f"GW: {topic_gw} | {kind}: empty payload array, dropped")
+        logger.warning(f"GW: {topic_gw or 'static'} | {kind}: empty payload array, dropped")
         return done("invalid")
     first = payload[0] if isinstance(payload, list) else payload
-    if first.stngw_id.upper() != topic_gw:
+    effective_gw = first.stngw_id.upper()
+    if topic_gw is not None and effective_gw != topic_gw:
         logger.warning(
             f"GW: {topic_gw} | {kind}: payload stngw_id {first.stngw_id!r} does not match topic, dropped"
         )
@@ -258,7 +277,7 @@ async def process_message(topic: str, raw: bytes) -> str:
             await queue_service.enqueue_ingestion(
                 kind=kind,
                 payload_dict=first.model_dump(),
-                stngw_id=topic_gw,
+                stngw_id=effective_gw,
                 source="mqtt",
                 rqi=req_id,
             )
@@ -266,15 +285,15 @@ async def process_message(topic: str, raw: bytes) -> str:
 
         result = await run_in_threadpool(_invoke_sync, _ROUTES[kind], payload)
         if isinstance(result, dict) and result.get("status") == "failed":
-            logger.warning(f"GW: {topic_gw} | {kind}: handler returned failed: {result.get('errors')}")
+            logger.warning(f"GW: {effective_gw} | {kind}: handler returned failed: {result.get('errors')}")
             return done("error")
         return done("ok")
     except HTTPException as exc:
         # e.g. 400 "station gateway ID is not mapped to any registered station"
-        logger.warning(f"GW: {topic_gw} | {kind}: rejected ({exc.status_code}): {exc.detail}")
+        logger.warning(f"GW: {effective_gw} | {kind}: rejected ({exc.status_code}): {exc.detail}")
         return done("rejected")
     except Exception:
-        logger.exception(f"GW: {topic_gw} | {kind}: unexpected error while ingesting")
+        logger.exception(f"GW: {effective_gw} | {kind}: unexpected error while ingesting")
         return done("error")
 
 
@@ -325,10 +344,13 @@ class MqttIngestService:
     def status(self) -> Dict[str, Any]:
         routes = topic_routes()
         kinds = {}
+        static_by_kind: Dict[str, List[str]] = {}
+        for s_topic, s_kind in (settings.MQTT_STATIC_TOPICS or {}).items():
+            static_by_kind.setdefault(s_kind, []).append(s_topic)
         for r in routes:
             entry = stats.by_kind.get(r.kind, {})
             by_status = dict(entry.get("by_status", {}))
-            kinds[r.kind] = {
+            kind_payload: Dict[str, Any] = {
                 "topic": r.subscription,
                 "received": sum(by_status.values()),
                 "ok": by_status.get("ok", 0),
@@ -336,6 +358,9 @@ class MqttIngestService:
                 "last_received_at": _iso(entry.get("last_received_at")),
                 "last_ok_at": _iso(entry.get("last_ok_at")),
             }
+            if r.kind in static_by_kind:
+                kind_payload["extra_topics"] = static_by_kind[r.kind]
+            kinds[r.kind] = kind_payload
         gateways = sorted(stats.gateways.items(), key=lambda kv: kv[1]["last_seen"], reverse=True)
         return {
             "enabled": settings.MQTT_ENABLED,
@@ -374,7 +399,12 @@ class MqttIngestService:
 
     def _subscriptions(self) -> List[str]:
         group = settings.MQTT_SHARED_GROUP.strip()
-        return [f"$share/{group}/{r.subscription}" if group else r.subscription for r in topic_routes()]
+        topics = [r.subscription for r in topic_routes()]
+        for raw_topic in (settings.MQTT_STATIC_TOPICS or {}):
+            clean_topic = raw_topic.strip()
+            if clean_topic and clean_topic not in topics:
+                topics.append(clean_topic)
+        return [f"$share/{group}/{t}" if group else t for t in topics]
 
     def _client(self) -> aiomqtt.Client:
         tls_params = None
